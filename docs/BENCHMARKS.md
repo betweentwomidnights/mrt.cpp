@@ -1,4 +1,6 @@
-# MRT3 performance on DGX Spark
+# MRT3 performance benchmarks
+
+## DGX Spark
 
 The benchmark uses a 60-second WAV made by looping the 120 BPM companion-project fixture. The transformer pass runs 1,500 frames at 25 Hz with fixed conditioning and greedy sampling. The timing table excludes the first 60 frames. GGUF variants use the same checkpoint and differ in projection storage type. GPU allocations are from Nsight Systems CUDA memory events for a separate complete four-second WAV render, including codec buffers.
 
@@ -18,6 +20,12 @@ Greedy agreement uses a separate 55-frame forced-feedback fixture. Playback dead
 | Vulkan | Q8_0 | 47.68 ms | 1,492/1,492 |
 
 On CUDA, p95 accompaniment readiness was 159.25 ms from the start of its source frame in FP16 and 150.12 ms in Q8_0. Vulkan's first tick included roughly 2.37 seconds of initialization, and the subsequent processing rate accumulated additional lag. Vulkan matched all 800 reference encoder codes on the codec parity fixture.
+
+## RTX 5070 Laptop GPU
+
+The CUDA 13 build ran under WSL2 on an RTX 5070 Laptop GPU with 8,123 MiB visible to CUDA. Q8_0 ran all 1,500 frames of the same transformer fixture in 66.78 seconds after model load. Excluding the first 60 frames, transformer time was 37.81 ms p50 and 55.85 ms p95. A separate 16-second Q8_0 paced replay took 23.37 seconds after model load, with 72.76 ms p95 per processing tick and 392 of 392 playback deadlines missed.
+
+The offline WAV path rendered 16 seconds of stereo PCM in 35.97 seconds of wall time including model load. Device-wide `nvidia-smi` usage was 1,195 MiB before launch and peaked at 4,441 MiB during rendering. These samples include desktop GPU use and driver allocations.
 
 ## Reproduce the transformer timings
 
