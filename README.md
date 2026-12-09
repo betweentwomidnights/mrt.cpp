@@ -106,6 +106,22 @@ build-cuda/bin/mrt-musiccoca "$musiccoca" --audio style.wav
 
 Pass `--style-audio style.wav` in place of `--prompt` to use a separate audio recording as the style reference. MusicCoCa averages the stereo channels, resamples to 16 kHz, and pools embeddings from 10-second clips. The text mapper is enabled by default and shares the generation seed. Use `--no-style-mapper` with `mrt-generate` or `--no-mapper` with `mrt-musiccoca` to omit it. The executables use the native runtime libraries directly. Python handles checkpoint conversion and reference checks.
 
+### Blend and change styles during a stream
+
+Repeat `--prompt` or `--style-audio` to mix styles. List one finite, nonnegative weight per prompt or reference in command-line order. MusicCoCa caches the prompt embeddings, computes their weighted average and quantizes it into conditioning tokens. Omitting `--style-weights` gives every prompt equal weight. All-zero weights mask style conditioning.
+
+```sh
+printf '1 0\n' > style-weights.txt
+build-cuda/bin/mrt-generate --stream models/magenta-realtime-3-base-Q8_0.gguf \
+  models/spectrostream-mrt3-F32.gguf input.wav accompaniment.wav \
+  --backend cuda --role bass+drums+other --musiccoca "$musiccoca" \
+  --prompt 'jazz funk with Rhodes and electric bass' \
+  --prompt 'synthwave with analog arpeggios and drum machine' \
+  --style-weights style-weights.txt --pace
+```
+
+During `--stream`, including `- -` PCM streams, publish new weights by replacing the file atomically from the same directory. For example, run `printf '0.25 0.75\n' > style-weights.next && mv style-weights.next style-weights.txt` from a second shell. The next generated 40 ms frame uses the new style tokens while the model and codec carry their state forward. Missing or malformed runtime updates leave the last valid weights active. `--wav` uses the initial weights for the whole render.
+
 ## Run SpectroStream separately
 
 ```sh

@@ -23,11 +23,9 @@
 namespace mrt {
 namespace {
 
-constexpr size_t embedding_size = 768;
 constexpr int text_length = 128;
 constexpr size_t clip_samples = 160000;
 constexpr int music_sample_rate = 16000;
-using Embedding = std::array<float, embedding_size>;
 
 template <auto Release>
 struct Deleter {
@@ -211,7 +209,7 @@ std::string lowercase(const std::string & text) {
     return lowered;
 }
 
-void normalize(Embedding & embedding) {
+void normalize(StyleEmbedding & embedding) {
     const float norm = std::sqrt(std::inner_product(embedding.begin(), embedding.end(), embedding.begin(), 0.0f));
     if (!std::isfinite(norm)) {
         throw std::runtime_error("non-finite MusicCoCa embedding");
@@ -225,14 +223,14 @@ void normalize(Embedding & embedding) {
 
 // NumPy RandomState uses MT19937 and emits the second polar Box-Muller
 // variate first. Keep its scalar seeding, uniform conversion and pair order.
-Embedding mapper_noise(uint32_t seed) {
+StyleEmbedding mapper_noise(uint32_t seed) {
     std::mt19937 rng(seed);
     auto uniform = [&]() {
         const auto high = rng() >> 5;
         const auto low = rng() >> 6;
         return (high * 67108864.0 + low) / 9007199254740992.0;
     };
-    Embedding noise{};
+    StyleEmbedding noise{};
     for (size_t i = 0; i < noise.size(); i += 2) {
         double x, y, radius;
         do {
@@ -264,9 +262,13 @@ struct MusicCoCa::Impl {
         return *tower;
     }
 
-    StyleTokens quantize(Embedding embedding) {
+    Tower & style_quantizer() {
+        return load(quantizer, "pretrained_vector_quantizer.tflite", 1);
+    }
+
+    StyleTokens quantize(StyleEmbedding embedding) {
         normalize(embedding);
-        auto & tower = load(quantizer, "pretrained_vector_quantizer.tflite", 1);
+        auto & tower = style_quantizer();
         tower.input(size_t(0)).write(embedding.data(), embedding.size());
         StyleTokens tokens{};
         tower.run().read(tokens.data(), tokens.size());
@@ -278,7 +280,7 @@ struct MusicCoCa::Impl {
         return tokens;
     }
 
-    StyleTokens from_text(const std::string & prompt, uint32_t seed, bool map_to_audio) {
+    StyleEmbedding embed_text(const std::string & prompt, uint32_t seed, bool map_to_audio) {
         if (!tokenizer) {
             auto next = std::make_unique<sentencepiece::SentencePieceProcessor>();
             const auto status = next->Load((resources / "spm.model").u8string());
@@ -302,7 +304,7 @@ struct MusicCoCa::Impl {
         auto & tower = load(text, "text_encoder.tflite", 2);
         tower.input("ids").write(ids.data(), ids.size());
         tower.input("paddings").write(padding.data(), padding.size());
-        Embedding embedding{};
+        StyleEmbedding embedding{};
         tower.run().read(embedding.data(), embedding.size());
 
         if (map_to_audio) {
@@ -314,15 +316,15 @@ struct MusicCoCa::Impl {
             refinement.run().read(embedding.data(), embedding.size());
         }
         normalize(embedding);
-        return quantize(embedding);
+        return embedding;
     }
 
-    StyleTokens from_audio(const std::filesystem::path & path) {
+    StyleEmbedding embed_audio(const std::filesystem::path & path) {
         const auto stereo = read_wav_stereo(path, music_sample_rate);
         const size_t samples = stereo.size() / 2;
         auto & frontend = load(prep, "audio_preprocessor.tflite", 1);
         auto & tower = load(music, "music_encoder.tflite", 1);
-        Embedding pooled{};
+        StyleEmbedding pooled{};
         std::vector<float> clip(clip_samples);
         std::vector<float> features(992 * 128);
         size_t count = 0;
@@ -336,7 +338,7 @@ struct MusicCoCa::Impl {
             frontend.input(size_t(0)).write(clip.data(), clip.size());
             frontend.run().read(features.data(), features.size());
             tower.input(size_t(0)).write(features.data(), features.size());
-            Embedding embedding{};
+            StyleEmbedding embedding{};
             tower.run().read(embedding.data(), embedding.size());
             std::transform(pooled.begin(), pooled.end(), embedding.begin(), pooled.begin(),
                            [](float a, float b) { return a + b; });
@@ -346,7 +348,7 @@ struct MusicCoCa::Impl {
             value /= static_cast<float>(count);
         }
         normalize(pooled);
-        return quantize(pooled);
+        return pooled;
     }
 };
 
@@ -354,10 +356,52 @@ MusicCoCa::MusicCoCa(const std::filesystem::path & resources)
     : impl_(std::make_unique<Impl>(resources)) {}
 MusicCoCa::~MusicCoCa() = default;
 StyleTokens MusicCoCa::from_text(const std::string & text, uint32_t seed, bool map_to_audio) {
-    return impl_->from_text(text, seed, map_to_audio);
+    return tokenize(embed_text(text, seed, map_to_audio));
 }
 StyleTokens MusicCoCa::from_audio(const std::filesystem::path & path) {
-    return impl_->from_audio(path);
+    return tokenize(embed_audio(path));
+}
+
+StyleEmbedding MusicCoCa::embed_text(const std::string & text, uint32_t seed, bool map_to_audio) {
+    return impl_->embed_text(text, seed, map_to_audio);
+}
+
+StyleEmbedding MusicCoCa::embed_audio(const std::filesystem::path & path) {
+    return impl_->embed_audio(path);
+}
+
+StyleTokens MusicCoCa::tokenize(const StyleEmbedding & embedding) {
+    return impl_->quantize(embedding);
+}
+
+StyleTokens MusicCoCa::blend(const std::vector<StyleEmbedding> & embeddings, const std::vector<float> & weights) {
+    if (embeddings.empty() || embeddings.size() != weights.size()) {
+        throw std::runtime_error("style blending requires one weight per embedding");
+    }
+    double total = 0.0;
+    for (float weight : weights) {
+        if (!std::isfinite(weight) || weight < 0.0f) {
+            throw std::runtime_error("style weights must be finite and nonnegative");
+        }
+        total += weight;
+    }
+    if (total == 0.0) {
+        // Prepare the quantizer during initial setup even if the stream starts muted.
+        impl_->style_quantizer();
+        StyleTokens masked{};
+        masked.fill(-1);
+        return masked;
+    }
+
+    StyleEmbedding blend{};
+    for (size_t i = 0; i < embeddings.size(); ++i) {
+        const auto weight = static_cast<float>(weights[i] / total);
+        if (weight == 0.0f) continue;
+        for (size_t j = 0; j < blend.size(); ++j) {
+            blend[j] += weight * embeddings[i][j];
+        }
+    }
+    return tokenize(blend);
 }
 
 }  // namespace mrt

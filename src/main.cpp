@@ -1,8 +1,6 @@
 #include "cli.h"
 #include "model.h"
-#ifdef MRT_HAS_MUSICCOCA
 #include "musiccoca.h"
-#endif
 #include "spectrostream.h"
 #include "profile.h"
 #include "wav.h"
@@ -16,10 +14,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numeric>
-#include <optional>
 #include <random>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -56,12 +56,18 @@ void usage(std::ostream & out) {
         << "  --style-tokens FILE  WAV mode: one row of 12 raw MusicCoCa codes\n"
 #ifdef MRT_HAS_MUSICCOCA
         << "  --musiccoca DIR      MusicCoCa resource directory for native prompts\n"
-        << "  --prompt TEXT        WAV mode text prompt\n"
-        << "  --style-audio WAV    WAV mode audio style reference\n"
+        << "  --prompt TEXT        Text style prompt (repeat to blend)\n"
+        << "  --style-audio WAV    Audio style reference (repeat to blend)\n"
+        << "  --style-weights FILE One row of weights in prompt order, reloadable in stream mode\n"
         << "  --no-style-mapper    Keep the raw text embedding for style quantization\n"
 #endif
         << "  --raw-timing         WAV mode: retain the model's 320 ms advance\n";
 }
+
+struct StylePrompt {
+    std::string value;
+    bool audio;
+};
 
 struct Options {
     std::string backend = "cpu";
@@ -69,8 +75,8 @@ struct Options {
     std::string logits_path;
     std::string stats_path;
     std::string style_path;
-    std::optional<std::string> prompt;
-    std::string style_audio;
+    std::vector<StylePrompt> prompts;
+    std::string style_weights;
     std::string musiccoca;
     float temperature = 1.0f;
     int top_k = 30;
@@ -116,8 +122,9 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         else if (!wav && flag == "--logits") result.logits_path = value;
         else if (!wav && flag == "--stats") result.stats_path = value;
         else if (wav && flag == "--style-tokens") result.style_path = value;
-        else if (wav && flag == "--prompt") result.prompt = value;
-        else if (wav && flag == "--style-audio") result.style_audio = value;
+        else if (wav && flag == "--prompt") result.prompts.push_back({value, false});
+        else if (wav && flag == "--style-audio") result.prompts.push_back({value, true});
+        else if (wav && flag == "--style-weights") result.style_weights = value;
         else if (wav && flag == "--musiccoca") result.musiccoca = value;
         else if (wav && flag == "--role") {
             const auto role = std::find(roles.begin(), roles.end(), value);
@@ -136,12 +143,13 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         || result.top_k < 1 || result.top_k > mrt::codebook_size) {
         throw std::runtime_error("invalid threads, temperature or top-k");
     }
-    const int style_inputs = int(result.prompt.has_value()) + int(!result.style_audio.empty())
-                           + int(!result.style_path.empty());
-    if (style_inputs > 1) {
-        throw std::runtime_error("choose one of --prompt, --style-audio or --style-tokens");
+    if (!result.style_path.empty() && !result.prompts.empty()) {
+        throw std::runtime_error("--style-tokens cannot be combined with native prompts");
     }
-    if (result.prompt.has_value() || !result.style_audio.empty()) {
+    if (!result.style_weights.empty() && result.prompts.empty()) {
+        throw std::runtime_error("--style-weights requires --prompt or --style-audio");
+    }
+    if (!result.prompts.empty()) {
 #ifndef MRT_HAS_MUSICCOCA
         throw std::runtime_error("native prompts require a build with MRT_MUSICCOCA=ON");
 #else
@@ -150,7 +158,8 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         }
 #endif
     }
-    if (!result.style_mapper && !result.prompt.has_value()) {
+    if (!result.style_mapper && std::none_of(result.prompts.begin(), result.prompts.end(),
+                                             [](const auto & prompt) { return !prompt.audio; })) {
         throw std::runtime_error("--no-style-mapper requires --prompt");
     }
     if (result.pace && result.raw_timing) {
@@ -316,27 +325,90 @@ void run_tokens(const char * model_path, const char * frames_path, const Options
     report_generation(frame, seconds_since(start));
 }
 
-mrt::Conditioning wav_conditioning(const Options & args) {
-    std::array<int32_t, mrt::style_levels> style{};
-    style.fill(-1);
+class StyleControl {
+public:
+    explicit StyleControl(const Options & args) {
+        tokens_.fill(-1);
+        if (!args.style_path.empty()) {
+            std::ifstream input(args.style_path);
+            std::string line, extra;
+            if (!std::getline(input, line) || input >> extra || !input.eof()) {
+                throw std::runtime_error("expected one row of MusicCoCa style tokens");
+            }
+            tokens_ = parse_row<mrt::style_levels>(line, args.style_path);
+        }
 #ifdef MRT_HAS_MUSICCOCA
-    if (args.prompt.has_value() || !args.style_audio.empty()) {
+        if (args.prompts.empty()) return;
+        weights_path_ = args.style_weights;
+        std::vector<float> weights(args.prompts.size(), 1.0f);
+        if (!weights_path_.empty() && !read_weights(weights)) {
+            throw std::runtime_error("expected " + std::to_string(weights.size())
+                                     + " finite nonnegative style weights in " + args.style_weights);
+        }
+
         const auto start = Clock::now();
-        mrt::MusicCoCa style_model(args.musiccoca);
-        style = args.prompt.has_value()
-            ? style_model.from_text(*args.prompt, args.seed, args.style_mapper)
-            : style_model.from_audio(args.style_audio);
+        auto model = std::make_unique<mrt::MusicCoCa>(args.musiccoca);
+        std::vector<mrt::StyleEmbedding> embeddings;
+        embeddings.reserve(args.prompts.size());
+        for (const auto & prompt : args.prompts) {
+            embeddings.push_back(prompt.audio ? model->embed_audio(prompt.value)
+                : model->embed_text(prompt.value, args.seed, args.style_mapper));
+        }
+        tokens_ = model->blend(embeddings, weights);
         std::cerr << "MusicCoCa load and inference: " << seconds_since(start) << " s\n";
+        if (!weights_path_.empty()) {
+            model_ = std::move(model);
+            embeddings_ = std::move(embeddings);
+            weights_ = std::move(weights);
+            next_weights_.resize(weights_.size());
+        }
+#endif
+    }
+
+    const mrt::StyleTokens & tokens() const { return tokens_; }
+
+    void refresh() {
+#ifdef MRT_HAS_MUSICCOCA
+        if (!model_) return;
+        if (!read_weights(next_weights_)) {
+            if (!invalid_weights_) {
+                std::cerr << "Ignoring invalid style weights in " << weights_path_ << '\n';
+            }
+            invalid_weights_ = true;
+            return;
+        }
+        invalid_weights_ = false;
+        if (next_weights_ != weights_) {
+            mrt::ProfileRange profile("mrt.style_blend");
+            tokens_ = model_->blend(embeddings_, next_weights_);
+            weights_.swap(next_weights_);
+        }
+#endif
+    }
+
+private:
+    mrt::StyleTokens tokens_{};
+#ifdef MRT_HAS_MUSICCOCA
+    std::filesystem::path weights_path_;
+    std::vector<mrt::StyleEmbedding> embeddings_;
+    std::vector<float> weights_, next_weights_;
+    std::unique_ptr<mrt::MusicCoCa> model_;
+    bool invalid_weights_ = false;
+
+    bool read_weights(std::vector<float> & result) const {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(weights_path_, error)) return false;
+        std::ifstream input(weights_path_);
+        for (auto & weight : result) {
+            if (!(input >> weight) || !std::isfinite(weight) || weight < 0.0f) return false;
+        }
+        input >> std::ws;
+        return input.eof() && !input.bad();
     }
 #endif
-    if (!args.style_path.empty()) {
-        std::ifstream input(args.style_path);
-        std::string line, extra;
-        if (!std::getline(input, line) || input >> extra || !input.eof()) {
-            throw std::runtime_error("expected one row of MusicCoCa style tokens");
-        }
-        style = parse_row<mrt::style_levels>(line, args.style_path);
-    }
+};
+
+mrt::Conditioning wav_conditioning(const Options & args, const mrt::StyleTokens & style) {
     mrt::Conditioning condition{};
     std::copy(style.begin(), style.end(), condition.begin());
     constexpr int control = mrt::style_levels + mrt::audio_levels;
@@ -355,7 +427,7 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
     }
     mrt::default_codec_precision(args.backend);
     const auto audio = mrt::read_wav_48k(input_path);
-    auto condition = wav_conditioning(args);
+    auto condition = wav_conditioning(args, StyleControl(args).tokens());
     const auto encode_start = Clock::now();
     mrt::SpectroStream codec(codec_path, args.backend, args.threads);
     const auto encoded = codec.encode(audio, mrt::audio_levels);
@@ -393,8 +465,8 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
 class AccompanimentStream {
 public:
     AccompanimentStream(const char * model_path, const char * codec_path,
-                        const Options & args, const mrt::Conditioning & condition)
-        : args_(args), condition_(condition), rng_(args.seed),
+                        const Options & args, StyleControl & style)
+        : args_(args), style_(style), condition_(wav_conditioning(args, style.tokens())), rng_(args.seed),
           codec_(codec_path, args.backend, args.threads), model_(model_path, args.backend, args.threads) {}
 
     bool push(const mrt::PCMFrame & input, mrt::PCMFrame & result) {
@@ -403,6 +475,8 @@ public:
             mrt::ProfileRange profile("mrt.codec_encode");
             if (!codec_.encode_frame(input, codes)) return false;
         }
+        style_.refresh();
+        std::copy(style_.tokens().begin(), style_.tokens().end(), condition_.begin());
         std::copy(codes.begin(), codes.end(), condition_.begin() + mrt::style_levels);
         last_ = generate_frame(model_, condition_, args_, rng_);
         mrt::ProfileRange profile("mrt.codec_decode");
@@ -415,6 +489,7 @@ public:
 
 private:
     const Options & args_;
+    StyleControl & style_;
     mrt::Conditioning condition_;
     std::mt19937 rng_;
     mrt::SpectroStream codec_;
@@ -540,8 +615,8 @@ void run_stream(const char * model_path, const char * codec_path, const char * i
         throw std::runtime_error("WAV output already exists");
     }
     mrt::default_codec_precision(args.backend);
-    const auto condition = wav_conditioning(args);
-    AccompanimentStream stream(model_path, codec_path, args, condition);
+    StyleControl style(args);
+    AccompanimentStream stream(model_path, codec_path, args, style);
     if (pipe) {
         stream_pipe(stream);
     } else {
