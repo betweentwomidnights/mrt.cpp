@@ -27,23 +27,19 @@ Backend open_backend(const std::string & name, int threads) {
 }
 
 
-namespace {
-constexpr int graph_nodes = 4096;
-}
-
 Allocator graph_allocator(ggml_backend_t backend) {
     return Allocator(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)),
                      ggml_gallocr_free);
 }
 
-std::vector<uint8_t> graph_arena() {
-    return std::vector<uint8_t>(graph_nodes * ggml_tensor_overhead()
-                                + ggml_graph_overhead_custom(graph_nodes, false));
+std::vector<uint8_t> graph_arena(size_t nodes) {
+    return std::vector<uint8_t>(nodes * ggml_tensor_overhead()
+                                + ggml_graph_overhead_custom(nodes, false));
 }
 
-Graph::Graph(std::vector<uint8_t> & arena)
+Graph::Graph(std::vector<uint8_t> & arena, size_t nodes)
     : ctx(ggml_init({arena.size(), arena.data(), true}), ggml_free),
-      graph(ggml_new_graph_custom(ctx.get(), graph_nodes, false)) {}
+      graph(ggml_new_graph_custom(ctx.get(), nodes, false)) {}
 
 Tensor * Graph::input(int count, ggml_type type) {
     auto * tensor = ggml_new_tensor_1d(ctx.get(), type, count);

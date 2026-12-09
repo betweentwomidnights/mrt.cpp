@@ -38,6 +38,18 @@ struct Cache {
     Tensor * value;
 };
 
+struct DepthGraph {
+    static constexpr size_t nodes = 1024;
+    std::vector<uint8_t> arena = graph_arena(nodes);
+    Allocator allocator;
+    Graph graph{arena, nodes};
+    Tensor * position = nullptr;
+    Tensor * token = nullptr;
+    Tensor * logits = nullptr;
+
+    explicit DepthGraph(ggml_backend_t backend) : allocator(graph_allocator(backend)) {}
+};
+
 std::array<int32_t, style_levels> style_rows(const Conditioning & condition) {
     std::array<int32_t, style_levels> result{};
     for (int i = 0; i < style_levels; ++i) {
@@ -75,6 +87,7 @@ struct Model::Impl {
     std::array<Cache, frame_layers> temporal_cache{};
     std::array<Cache, frame_layers> cross_cache{};
     std::array<Cache, depth_layers> depth_cache{};
+    std::array<std::unique_ptr<DepthGraph>, output_levels> depth_graphs;
     Tensor * temporal_hidden;
     Tensor * encoder_hidden;
     int32_t frame = 0;
@@ -289,51 +302,59 @@ struct Model::Impl {
         level = 0;
     }
 
+    std::unique_ptr<DepthGraph> build_depth_graph(int step) {
+        // At a given RVQ level, the cache view and logits slice are identical
+        // for every frame. Keep tensor metadata and device addresses stable.
+        auto depth = std::make_unique<DepthGraph>(backend.get());
+        auto & g = depth->graph;
+        auto * ctx = g.ctx.get();
+        depth->position = g.input(1);
+        auto * x = temporal_hidden;
+        if (step > 0) {
+            depth->token = g.input(1);
+            x = ggml_get_rows(ctx, weight("output_embd.weight", frame_width, output_vocab), depth->token);
+            x = ggml_scale(ctx, x, std::sqrt(frame_width));
+        }
+        x = affine(ctx, x, "depth.input_proj", depth_width);
+        for (int i = 0; i < depth_layers; ++i) {
+            const auto name = "depth.blk." + std::to_string(i);
+            x = attention(g, x, nullptr, depth->position, depth_cache[i], step, name + ".self", false);
+            x = feed_forward(ctx, x, 4096, name + ".ffn");
+        }
+        x = layer_norm(ctx, x, "depth.norm");
+        auto * matrix = weight("depth.logits.weight", depth_width, output_vocab, true);
+        auto * bias = weight("depth.logits.bias", output_vocab);
+        const size_t first_row = reserved + step * codebook_size;
+        matrix = ggml_view_2d(ctx, matrix, depth_width, codebook_size, matrix->nb[1], first_row * matrix->nb[1]);
+        bias = ggml_view_1d(ctx, bias, codebook_size, first_row * bias->nb[0]);
+        depth->logits = ggml_add(ctx, ggml_mul_mat(ctx, matrix, x), bias);
+        ggml_set_output(depth->logits);
+        g.append(depth->logits);
+        g.allocate(depth->allocator.get());
+        return depth;
+    }
+
     Logits depth_logits(FrameTiming * timing) {
         const auto start = Clock::now();
         ProfileRange profile("mrt.depth");
         if (level == output_levels || logits_ready) {
             throw std::logic_error("depth_logits requires a frame and an unused level");
         }
-        Graph g(arena);
-        auto * ctx = g.ctx.get();
-        auto * position = g.input(1);
-        Tensor * token = nullptr;
-        auto * x = temporal_hidden;
-        if (level > 0) {
-            token = g.input(1);
-            x = ggml_get_rows(ctx, weight("output_embd.weight", frame_width, output_vocab), token);
-            x = ggml_scale(ctx, x, std::sqrt(frame_width));
-        }
-        x = affine(ctx, x, "depth.input_proj", depth_width);
-        for (int i = 0; i < depth_layers; ++i) {
-            const auto name = "depth.blk." + std::to_string(i);
-            x = attention(g, x, nullptr, position, depth_cache[i], level, name + ".self", false);
-            x = feed_forward(ctx, x, 4096, name + ".ffn");
-        }
-        x = layer_norm(ctx, x, "depth.norm");
-        auto * matrix = weight("depth.logits.weight", depth_width, output_vocab, true);
-        auto * bias = weight("depth.logits.bias", output_vocab);
-        const size_t first_row = reserved + level * codebook_size;
-        matrix = ggml_view_2d(ctx, matrix, depth_width, codebook_size, matrix->nb[1], first_row * matrix->nb[1]);
-        bias = ggml_view_1d(ctx, bias, codebook_size, first_row * bias->nb[0]);
-        auto * logits = ggml_add(ctx, ggml_mul_mat(ctx, matrix, x), bias);
-        ggml_set_output(logits);
-        g.append(logits);
-        g.allocate(allocator.get());
+        auto & depth = depth_graphs[level];
+        if (!depth) depth = build_depth_graph(level);
         const int32_t position_value = level;
-        ggml_backend_tensor_set(position, &position_value, 0, sizeof(position_value));
-        if (token) {
-            ggml_backend_tensor_set(token, &depth_input, 0, sizeof(depth_input));
+        ggml_backend_tensor_set(depth->position, &position_value, 0, sizeof(position_value));
+        if (depth->token) {
+            ggml_backend_tensor_set(depth->token, &depth_input, 0, sizeof(depth_input));
         }
-        g.compute(backend.get());
+        depth->graph.compute(backend.get());
 
         const auto readback_start = Clock::now();
         if (timing) timing->depth_ms += milliseconds(start);
         Logits result{};
         {
             ProfileRange readback("mrt.logits_readback");
-            ggml_backend_tensor_get(logits, result.data(), 0, sizeof(result));
+            ggml_backend_tensor_get(depth->logits, result.data(), 0, sizeof(result));
         }
         if (timing) timing->readback_ms += milliseconds(readback_start);
         for (auto & logit : result) {
@@ -364,8 +385,11 @@ void Model::begin_frame(const Conditioning & condition, FrameTiming * timing, bo
 }
 Logits Model::depth_logits(FrameTiming * timing) { return impl_->depth_logits(timing); }
 ModelMemory Model::memory() const {
-    return {impl_->weights.size(), ggml_backend_buffer_get_size(impl_->state_buffer.get()),
-            ggml_gallocr_get_buffer_size(impl_->allocator.get(), 0)};
+    size_t scratch = ggml_gallocr_get_buffer_size(impl_->allocator.get(), 0);
+    for (const auto & depth : impl_->depth_graphs) {
+        if (depth) scratch += ggml_gallocr_get_buffer_size(depth->allocator.get(), 0);
+    }
+    return {impl_->weights.size(), ggml_backend_buffer_get_size(impl_->state_buffer.get()), scratch};
 }
 void Model::accept_token(int32_t token) { impl_->accept_token(token); }
 

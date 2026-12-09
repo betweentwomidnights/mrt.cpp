@@ -13,9 +13,11 @@ cmake --build build-cpu -j 4
 
 PATH=/usr/local/cuda/bin:$PATH cmake -S . -B build-cuda \
   -DCMAKE_BUILD_TYPE=Release -DMRT_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121 \
-  -DGGML_CUDA_GRAPHS=OFF
+  -DGGML_CUDA_GRAPHS=ON
 cmake --build build-cuda -j 4
 ```
+
+The depth decoder keeps one GGML graph per RVQ level so CUDA can replay it across frames. Set `GGML_CUDA_DISABLE_GRAPHS=1` before launch to measure direct dispatch with the same build.
 
 For Vulkan, install Vulkan development headers, `glslc`, and the SPIR-V Headers CMake package, then configure with `-DMRT_VULKAN=ON`. Select `--backend vulkan` at runtime. See [the benchmark and profiling commands](docs/BENCHMARKS.md).
 
@@ -85,7 +87,7 @@ git -C .work/litert-sdk sparse-checkout set litert/c litert/build_common
 litert="$(python -c 'import ai_edge_litert; from pathlib import Path; print(Path(ai_edge_litert.__file__).with_name("libLiteRt.so"))')"
 PATH=/usr/local/cuda/bin:$PATH cmake -S . -B build-cuda \
   -DCMAKE_BUILD_TYPE=Release -DMRT_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121 \
-  -DGGML_CUDA_GRAPHS=OFF -DMRT_MUSICCOCA=ON \
+  -DGGML_CUDA_GRAPHS=ON -DMRT_MUSICCOCA=ON \
   -DMRT_LITERT_INCLUDE_DIR="$PWD/.work/litert-sdk" -DMRT_LITERT_LIBRARY="$litert"
 cmake --build build-cuda -j 4
 ```

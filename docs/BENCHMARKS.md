@@ -57,6 +57,24 @@ nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --cuda-memory-usage
 
 The FP32 trace spent about 91% of recorded GPU kernel time in matrix-vector kernels. CUDA API synchronization time includes the wait for those kernels. The separate logits readback averaged about 0.07 ms per frame on CUDA.
 
+## Depth graph reuse on the Spark
+
+Each of the 12 RVQ levels keeps its graph and scratch allocation across frames. The level determines the depth KV cache view and logits slice. The previous sampled token is uploaded to the same graph input before each evaluation.
+
+The CUDA Q8_0 benchmark used 500 conditioning frames at seed 42 and excluded the first 60 from timing. The first row uses commit `11d098b`. The second row uses the cached graphs with `GGML_CUDA_GRAPHS=OFF`. The third row builds with `GGML_CUDA_GRAPHS=ON`.
+
+| Depth execution | Mean time for all 12 depth steps | Transformer p95 |
+| --- | ---: | ---: |
+| Rebuild each frame | 8.82 ms | 20.94 ms |
+| Reuse GGML graphs | 8.10 ms | 20.11 ms |
+| Reuse and replay CUDA graphs | 7.38 ms | 19.67 ms |
+
+All three runs sampled identical tokens. CUDA replay also reproduced all FP32 forced-feedback logits byte for byte. GGML model scratch grew by 611 KiB. An eight-second streaming trace counted 14 CUDA captures and 2,785 graph launches, including the codec, and produced a byte-identical WAV.
+
+With CUDA replay enabled, the 60-second Q8_0 paced WAV run met all 1,492 playback deadlines. The p95 processing tick was 27.56 ms, and the peak tick was 149.36 ms during the run. Playback was scheduled 320 ms after each source frame started.
+
+To compare the two dispatch paths on one build, run the transformer timing command with and without `GGML_CUDA_DISABLE_GRAPHS=1`. To count replay launches, profile the streaming command with `nsys profile --trace=cuda,nvtx --cuda-graph-trace=graph` and inspect `cudaGraphLaunch` and `cudaStreamBeginCapture` in the CUDA API summary.
+
 ## Reproduce the streaming replay
 
 ```sh

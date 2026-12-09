@@ -20,13 +20,14 @@ using Tensor = ggml_tensor;
 
 Backend open_backend(const std::string & name, int threads);
 Allocator graph_allocator(ggml_backend_t backend);
-std::vector<uint8_t> graph_arena();
+constexpr size_t default_graph_nodes = 4096;
+std::vector<uint8_t> graph_arena(size_t nodes = default_graph_nodes);
 
 struct Graph {
     Context ctx;
     ggml_cgraph * graph;
 
-    explicit Graph(std::vector<uint8_t> & arena);
+    explicit Graph(std::vector<uint8_t> & arena, size_t nodes = default_graph_nodes);
     Tensor * input(int count, ggml_type type = GGML_TYPE_I32);
     void append(Tensor * tensor);
     void allocate(ggml_gallocr_t allocator);
