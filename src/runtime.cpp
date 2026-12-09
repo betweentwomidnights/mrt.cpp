@@ -1,0 +1,135 @@
+#include "runtime.h"
+#include "gguf.h"
+
+#include <algorithm>
+#include <fstream>
+#include <stdexcept>
+
+namespace mrt {
+
+Backend open_backend(const std::string & name, int threads) {
+    ggml_backend_load_all();
+    const char * device_name = name == "cpu" ? "CPU" : "CUDA0";
+    Backend backend(ggml_backend_init_by_name(device_name, nullptr), ggml_backend_free);
+    if (!backend) {
+        throw std::runtime_error("GGML backend unavailable: " + name);
+    }
+    if (name == "cpu") {
+        auto * device = ggml_backend_get_device(backend.get());
+        auto * registry = ggml_backend_dev_backend_reg(device);
+        auto fn = reinterpret_cast<ggml_backend_set_n_threads_t>(
+            ggml_backend_reg_get_proc_address(registry, "ggml_backend_set_n_threads"));
+        if (fn) {
+            fn(backend.get(), threads);
+        }
+    }
+    return backend;
+}
+
+
+namespace {
+constexpr int graph_nodes = 4096;
+}
+
+Allocator graph_allocator(ggml_backend_t backend) {
+    return Allocator(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)),
+                     ggml_gallocr_free);
+}
+
+std::vector<uint8_t> graph_arena() {
+    return std::vector<uint8_t>(graph_nodes * ggml_tensor_overhead()
+                                + ggml_graph_overhead_custom(graph_nodes, false));
+}
+
+Graph::Graph(std::vector<uint8_t> & arena)
+    : ctx(ggml_init({arena.size(), arena.data(), true}), ggml_free),
+      graph(ggml_new_graph_custom(ctx.get(), graph_nodes, false)) {}
+
+Tensor * Graph::input(int count, ggml_type type) {
+    auto * tensor = ggml_new_tensor_1d(ctx.get(), type, count);
+    ggml_set_input(tensor);
+    return tensor;
+}
+
+void Graph::append(Tensor * tensor) {
+    ggml_build_forward_expand(graph, tensor);
+}
+
+void Graph::allocate(ggml_gallocr_t allocator) {
+    if (!ggml_gallocr_alloc_graph(allocator, graph)) {
+        throw std::runtime_error("could not allocate the GGML graph");
+    }
+}
+
+void Graph::compute(ggml_backend_t backend) {
+    const auto status = ggml_backend_graph_compute(backend, graph);
+    if (status != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string("GGML graph failed: ") + ggml_status_to_string(status));
+    }
+}
+
+Weights::Weights(ggml_backend_t backend, const std::string & path,
+                 const std::string & architecture, int count) {
+    ggml_context * tensor_context = nullptr;
+    Handle<gguf_context, gguf_free> file(
+        gguf_init_from_file(path.c_str(), {true, &tensor_context}), gguf_free);
+    context_.reset(tensor_context);
+    if (!file) {
+        throw std::runtime_error("could not read GGUF: " + path);
+    }
+    const auto arch = gguf_find_key(file.get(), "general.architecture");
+    const auto version = gguf_find_key(file.get(), (architecture + ".layout_version").c_str());
+    if (arch < 0 || gguf_get_kv_type(file.get(), arch) != GGUF_TYPE_STRING
+        || std::string(gguf_get_val_str(file.get(), arch)) != architecture
+        || version < 0 || gguf_get_kv_type(file.get(), version) != GGUF_TYPE_UINT32
+        || gguf_get_val_u32(file.get(), version) != 1
+        || gguf_get_n_tensors(file.get()) != count) {
+        throw std::runtime_error("expected a " + architecture + " GGUF with tensor layout version 1");
+    }
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) {
+        throw std::runtime_error("could not open GGUF tensor data");
+    }
+    auto bound = input.tellg();
+    if (bound < 0) {
+        throw std::runtime_error("could not determine GGUF size");
+    }
+    auto length = static_cast<uint64_t>(bound);
+    const auto data_offset = gguf_get_data_offset(file.get());
+    for (int64_t i = 0; i < gguf_get_n_tensors(file.get()); ++i) {
+        auto offset = gguf_get_tensor_offset(file.get(), i);
+        auto size = gguf_get_tensor_size(file.get(), i);
+        if (gguf_get_tensor_type(file.get(), i) != GGML_TYPE_F32
+            || data_offset > length || offset > length - data_offset
+            || size > length - data_offset - offset) {
+            throw std::runtime_error("invalid or truncated F32 GGUF tensor data");
+        }
+    }
+
+    buffer_.reset(ggml_backend_alloc_ctx_tensors(context_.get(), backend));
+    if (!buffer_) {
+        throw std::runtime_error("could not allocate " + architecture + " weights");
+    }
+    ggml_backend_buffer_set_usage(buffer_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::vector<char> bytes(8 * 1024 * 1024);
+    for (int64_t i = 0; i < gguf_get_n_tensors(file.get()); ++i) {
+        auto * tensor = ggml_get_tensor(context_.get(), gguf_get_tensor_name(file.get(), i));
+        input.seekg(static_cast<std::streamoff>(data_offset + gguf_get_tensor_offset(file.get(), i)));
+        const auto size = ggml_nbytes(tensor);
+        for (size_t offset = 0; offset < size;) {
+            const size_t count = std::min(bytes.size(), size - offset);
+            if (!input.read(bytes.data(), static_cast<std::streamsize>(count))) {
+                throw std::runtime_error("failed to read weight " + std::string(tensor->name));
+            }
+            ggml_backend_tensor_set(tensor, bytes.data(), offset, count);
+            offset += count;
+        }
+    }
+}
+
+
+Tensor * Weights::find(const std::string & name) const {
+    return ggml_get_tensor(context_.get(), name.c_str());
+}
+
+}  // namespace mrt

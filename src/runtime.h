@@ -1,0 +1,47 @@
+#pragma once
+
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace mrt {
+
+template <typename T, void (*Free)(T *)>
+using Handle = std::unique_ptr<T, decltype(Free)>;
+using Context = Handle<ggml_context, ggml_free>;
+using Backend = Handle<ggml_backend, ggml_backend_free>;
+using Buffer = Handle<ggml_backend_buffer, ggml_backend_buffer_free>;
+using Allocator = Handle<ggml_gallocr, ggml_gallocr_free>;
+using Tensor = ggml_tensor;
+
+Backend open_backend(const std::string & name, int threads);
+Allocator graph_allocator(ggml_backend_t backend);
+std::vector<uint8_t> graph_arena();
+
+struct Graph {
+    Context ctx;
+    ggml_cgraph * graph;
+
+    explicit Graph(std::vector<uint8_t> & arena);
+    Tensor * input(int count, ggml_type type = GGML_TYPE_I32);
+    void append(Tensor * tensor);
+    void allocate(ggml_gallocr_t allocator);
+    void compute(ggml_backend_t backend);
+};
+
+class Weights {
+public:
+    Weights(ggml_backend_t backend, const std::string & path, const std::string & architecture,
+            int count);
+    Tensor * find(const std::string & name) const;
+
+private:
+    Context context_{nullptr, ggml_free};
+    Buffer buffer_{nullptr, ggml_backend_buffer_free};
+};
+
+}  // namespace mrt

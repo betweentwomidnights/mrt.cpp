@@ -1,14 +1,10 @@
 #include "model.h"
 
-#include "ggml-alloc.h"
-#include "ggml-backend.h"
-#include "ggml.h"
-#include "gguf.h"
+#include "runtime.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -29,55 +25,9 @@ constexpr int conditioning_offset = reserved + 1;
 constexpr int output_vocab = reserved + output_levels * codebook_size;
 constexpr float norm_epsilon = 1e-6f;
 
-template <typename T, void (*Free)(T *)>
-using Handle = std::unique_ptr<T, decltype(Free)>;
-using Context = Handle<ggml_context, ggml_free>;
-using Backend = Handle<ggml_backend, ggml_backend_free>;
-using Buffer = Handle<ggml_backend_buffer, ggml_backend_buffer_free>;
-using Allocator = Handle<ggml_gallocr, ggml_gallocr_free>;
-using Tensor = ggml_tensor;
-
-Backend open_backend(const std::string & name, int threads) {
-    ggml_backend_load_all();
-    const char * device_name = name == "cpu" ? "CPU" : "CUDA0";
-    Backend backend(ggml_backend_init_by_name(device_name, nullptr), ggml_backend_free);
-    if (!backend) {
-        throw std::runtime_error("GGML backend unavailable: " + name);
-    }
-    if (name == "cpu") {
-        auto * device = ggml_backend_get_device(backend.get());
-        auto * registry = ggml_backend_dev_backend_reg(device);
-        auto fn = reinterpret_cast<ggml_backend_set_n_threads_t>(
-            ggml_backend_reg_get_proc_address(registry, "ggml_backend_set_n_threads"));
-        if (fn) {
-            fn(backend.get(), threads);
-        }
-    }
-    return backend;
-}
-
 struct Cache {
     Tensor * key;
     Tensor * value;
-};
-
-struct Graph {
-    Context ctx;
-    ggml_cgraph * graph;
-
-    explicit Graph(std::vector<uint8_t> & arena)
-        : ctx(ggml_init({arena.size(), arena.data(), true}), ggml_free),
-          graph(ggml_new_graph_custom(ctx.get(), 4096, false)) {}
-
-    Tensor * input(int count, ggml_type type = GGML_TYPE_I32) {
-        auto * tensor = ggml_new_tensor_1d(ctx.get(), type, count);
-        ggml_set_input(tensor);
-        return tensor;
-    }
-
-    void append(Tensor * tensor) {
-        ggml_build_forward_expand(graph, tensor);
-    }
 };
 
 std::array<int32_t, style_levels> style_rows(const Conditioning & condition) {
@@ -108,12 +58,11 @@ std::array<int32_t, audio_levels + 4> input_rows(const Conditioning & condition)
 
 struct Model::Impl {
     Backend backend;
-    Context weights{nullptr, ggml_free};
-    Buffer weight_buffer{nullptr, ggml_backend_buffer_free};
+    Weights weights;
     Context state{nullptr, ggml_free};
     Buffer state_buffer{nullptr, ggml_backend_buffer_free};
     Allocator allocator;
-    std::vector<uint8_t> graph_arena;
+    std::vector<uint8_t> arena = graph_arena();
     std::array<Cache, frame_layers> encoder_cache{};
     std::array<Cache, frame_layers> temporal_cache{};
     std::array<Cache, frame_layers> cross_cache{};
@@ -127,10 +76,8 @@ struct Model::Impl {
 
     Impl(const std::string & path, const std::string & device, int threads)
         : backend(open_backend(device, threads)),
-          allocator(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())),
-                    ggml_gallocr_free),
-          graph_arena(4096 * ggml_tensor_overhead() + ggml_graph_overhead_custom(4096, false)) {
-        load(path);
+          weights(backend.get(), path, "mrt3", 413),
+          allocator(graph_allocator(backend.get())) {
         constexpr int tensors = (frame_layers * 3 + depth_layers) * 2 + 1;
         state.reset(ggml_init({tensors * ggml_tensor_overhead(), nullptr, true}));
         auto allocate_cache = [&](auto & caches, int width, int window) {
@@ -150,66 +97,8 @@ struct Model::Impl {
         }
     }
 
-    void load(const std::string & path) {
-        ggml_context * tensor_context = nullptr;
-        Handle<gguf_context, gguf_free> file(
-            gguf_init_from_file(path.c_str(), {true, &tensor_context}), gguf_free);
-        weights.reset(tensor_context);
-        if (!file) {
-            throw std::runtime_error("could not read GGUF: " + path);
-        }
-        const auto arch = gguf_find_key(file.get(), "general.architecture");
-        const auto version = gguf_find_key(file.get(), "mrt3.layout_version");
-        if (arch < 0 || gguf_get_kv_type(file.get(), arch) != GGUF_TYPE_STRING
-            || std::string(gguf_get_val_str(file.get(), arch)) != "mrt3"
-            || version < 0 || gguf_get_kv_type(file.get(), version) != GGUF_TYPE_UINT32
-            || gguf_get_val_u32(file.get(), version) != 1
-            || gguf_get_n_tensors(file.get()) != 413) {
-            throw std::runtime_error("expected an MRT3 base GGUF with tensor layout version 1");
-        }
-        std::ifstream input(path, std::ios::binary | std::ios::ate);
-        if (!input) {
-            throw std::runtime_error("could not open GGUF tensor data");
-        }
-        auto bound = input.tellg();
-        if (bound < 0) {
-            throw std::runtime_error("could not determine GGUF size");
-        }
-        auto length = static_cast<uint64_t>(bound);
-        const auto data_offset = gguf_get_data_offset(file.get());
-        for (int64_t i = 0; i < gguf_get_n_tensors(file.get()); ++i) {
-            auto offset = gguf_get_tensor_offset(file.get(), i);
-            auto size = gguf_get_tensor_size(file.get(), i);
-            if (gguf_get_tensor_type(file.get(), i) != GGML_TYPE_F32
-                || data_offset > length || offset > length - data_offset
-                || size > length - data_offset - offset) {
-                throw std::runtime_error("invalid or truncated F32 GGUF tensor data");
-            }
-        }
-
-        weight_buffer.reset(ggml_backend_alloc_ctx_tensors(weights.get(), backend.get()));
-        if (!weight_buffer) {
-            throw std::runtime_error("could not allocate MRT3 weights");
-        }
-        ggml_backend_buffer_set_usage(weight_buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        std::vector<char> bytes(8 * 1024 * 1024);
-        for (int64_t i = 0; i < gguf_get_n_tensors(file.get()); ++i) {
-            auto * tensor = ggml_get_tensor(weights.get(), gguf_get_tensor_name(file.get(), i));
-            input.seekg(static_cast<std::streamoff>(data_offset + gguf_get_tensor_offset(file.get(), i)));
-            const auto size = ggml_nbytes(tensor);
-            for (size_t offset = 0; offset < size;) {
-                const size_t count = std::min(bytes.size(), size - offset);
-                if (!input.read(bytes.data(), static_cast<std::streamsize>(count))) {
-                    throw std::runtime_error("failed to read weight " + std::string(tensor->name));
-                }
-                ggml_backend_tensor_set(tensor, bytes.data(), offset, count);
-                offset += count;
-            }
-        }
-    }
-
     Tensor * weight(const std::string & name, int width, int rows = 1) {
-        auto * tensor = ggml_get_tensor(weights.get(), name.c_str());
+        auto * tensor = weights.find(name);
         if (!tensor || tensor->ne[0] != width || tensor->ne[1] != rows ||
             tensor->ne[2] != 1 || tensor->ne[3] != 1) {
             throw std::runtime_error("missing or incompatible tensor: " + name);
@@ -298,24 +187,11 @@ struct Model::Impl {
         return ggml_add(ctx, x, rms(ctx, y, name + ".post_norm"));
     }
 
-    void allocate(Graph & g) {
-        if (!ggml_gallocr_alloc_graph(allocator.get(), g.graph)) {
-            throw std::runtime_error("could not allocate the GGML graph");
-        }
-    }
-
-    void compute(Graph & g) {
-        const auto status = ggml_backend_graph_compute(backend.get(), g.graph);
-        if (status != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error(std::string("GGML graph failed: ") + ggml_status_to_string(status));
-        }
-    }
-
     void begin_frame(const Conditioning & condition) {
         if (level != output_levels || frame == std::numeric_limits<int32_t>::max()) {
             throw std::logic_error("could not advance MRT3 frame");
         }
-        Graph g(graph_arena);
+        Graph g(arena);
         auto * ctx = g.ctx.get();
         auto * position = g.input(1);
         auto * style_ids = g.input(style_levels);
@@ -346,7 +222,7 @@ struct Model::Impl {
             temporal = feed_forward(ctx, temporal, 8192, name + ".ffn");
         }
         g.append(ggml_cpy(ctx, temporal, temporal_hidden));
-        allocate(g);
+        g.allocate(allocator.get());
         const auto style_indices = style_rows(condition);
         const auto input_indices = input_rows(condition);
         ggml_backend_tensor_set(position, &frame, 0, sizeof(frame));
@@ -360,7 +236,7 @@ struct Model::Impl {
             keep[slot] = 1.0f - std::max(0.0f, temporal_dropout_rate - decay);
         }
         ggml_backend_tensor_set(distance_weights, keep.data(), 0, history * sizeof(float));
-        compute(g);
+        g.compute(backend.get());
         level = 0;
     }
 
@@ -368,7 +244,7 @@ struct Model::Impl {
         if (level == output_levels || logits_ready) {
             throw std::logic_error("depth_logits requires a frame and an unused level");
         }
-        Graph g(graph_arena);
+        Graph g(arena);
         auto * ctx = g.ctx.get();
         auto * position = g.input(1);
         Tensor * token = nullptr;
@@ -393,13 +269,13 @@ struct Model::Impl {
         auto * logits = ggml_add(ctx, ggml_mul_mat(ctx, matrix, x), bias);
         ggml_set_output(logits);
         g.append(logits);
-        allocate(g);
+        g.allocate(allocator.get());
         const int32_t position_value = level;
         ggml_backend_tensor_set(position, &position_value, 0, sizeof(position_value));
         if (token) {
             ggml_backend_tensor_set(token, &depth_input, 0, sizeof(depth_input));
         }
-        compute(g);
+        g.compute(backend.get());
 
         Logits result{};
         ggml_backend_tensor_get(logits, result.data(), 0, sizeof(result));

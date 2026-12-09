@@ -14,6 +14,13 @@ set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 add_subdirectory(ggml)
 
-add_executable(mrt-generate src/main.cpp src/model.cpp)
-target_compile_features(mrt-generate PRIVATE cxx_std_17)
-target_link_libraries(mrt-generate PRIVATE ggml)
+add_library(mrt STATIC src/model.cpp src/runtime.cpp src/spectrostream.cpp src/wav.cpp)
+target_compile_features(mrt PUBLIC cxx_std_17)
+target_include_directories(mrt SYSTEM PRIVATE vendor)
+target_link_libraries(mrt PRIVATE ggml)
+
+add_executable(mrt-generate src/main.cpp)
+target_link_libraries(mrt-generate PRIVATE mrt)
+
+add_executable(mrt-codec src/codec-main.cpp)
+target_link_libraries(mrt-codec PRIVATE mrt)

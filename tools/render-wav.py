@@ -1,24 +1,14 @@
 #!/usr/bin/env python3
-"""Render MRT3 accompaniment using GGML generation and the upstream JAX codec."""
+"""Render MRT3 accompaniment with optional MusicCoCa text prompting."""
 
 import argparse
-from dataclasses import replace
-import math
 from pathlib import Path
 import subprocess
 import tempfile
 
-from flax.traverse_util import unflatten_dict
-import jax
-import jax.numpy as jnp
 import numpy as np
-from safetensors import safe_open
-from scipy.signal import resample_poly
-import sequence_layers.jax as sl
-import soundfile as sf
 
 from magenta_rt.config import ROLE_NAMES
-from magenta_rt.jax.spectrostream import stft_spectrostream_40ms_generic_48khz_stereo_config
 
 
 RATE = 48000
@@ -27,6 +17,11 @@ ANTICIPATION_FRAMES = 8
 
 
 def load_audio(path: Path):
+    import math
+
+    from scipy.signal import resample_poly
+    import soundfile as sf
+
     audio, rate = sf.read(path, dtype="float32", always_2d=True)
     if audio.shape[1] == 1:
         audio = np.repeat(audio, 2, axis=1)
@@ -47,43 +42,34 @@ def get_style(prompt, resources, seed):
     return np.asarray(style.tokenize(style.embed(prompt, use_mapper=True, seed=seed)))
 
 
-def render(args):
+def render_native(args):
+    command = [
+        str(args.bin.resolve()), "--wav", str(args.gguf), str(args.codec),
+        str(args.input), str(args.output), "--backend", args.backend, "--seed", str(args.seed),
+    ]
+    if args.role is not None:
+        command.extend(("--role", args.role))
+    if args.raw_timing:
+        command.append("--raw-timing")
+    with tempfile.TemporaryDirectory(prefix="mrt-style-") as scratch:
+        if args.prompt is not None:
+            style = get_style(args.prompt, args.musiccoca, args.seed)
+            style_path = Path(scratch) / "style.txt"
+            np.savetxt(style_path, style.reshape(1, 12), fmt="%d")
+            command.extend(("--style-tokens", str(style_path)))
+        subprocess.run(command, check=True)
+
+
+def render_reference(args):
+    import soundfile as sf
+
+    from reference_spectrostream import codec_functions
+
     audio = load_audio(args.input)
     sample_count = len(audio)
     audio = np.pad(audio, ((0, -sample_count % FRAME), (0, 0)))
-    config = stft_spectrostream_40ms_generic_48khz_stereo_config(
-        rvq_truncation_level=12, encoded_truncation_level=8,
-    )
-    codec = config.make()
-    # v3.0.0's STFT conversion supports stereo but declares a mono input spec.
-    # Override the shape check on that stateless frontend only.
-    stft = config.stft
-    fft, convert, cast = stft.layers
-    bins = config.stft_fft_length // 2 + 1
-    convert = replace(convert, expected_input_spec=sl.ShapeDType((bins, 2), jnp.complex64))
-    stereo_stft = replace(stft, layers=(fft, convert, cast)).make()
-    with safe_open(args.checkpoint, framework="numpy") as source:
-        params = unflatten_dict({
-            tuple(key.split("/")[2:]): jnp.asarray(source.get_tensor(key))
-            for key in source.keys() if key.startswith("params/soundstream/")
-        })
-
-    @jax.jit
-    def encode(params, samples):
-        features = stereo_stft.apply({}, sl.Sequence.from_values(samples), training=False)
-
-        def quantize(model, spectrogram):
-            embeddings = model.encoder.layer(spectrogram, training=False)
-            return model.quantizer.embeddings_to_codes(embeddings)
-
-        return codec.apply({"params": params}, features, method=quantize).values
-
-    @jax.jit
-    def decode(params, codes):
-        return codec.apply({"params": params}, sl.Sequence.from_values(codes),
-                           training=False, method=codec.codes_to_waveform).values
-
-    codes = np.asarray(encode(params, jnp.asarray(audio[None])))[0]
+    encode, decode = codec_functions(args.checkpoint)
+    codes = encode(audio)
     if codes.shape != (len(audio) // FRAME, 8):
         raise ValueError(f"unexpected SpectroStream input shape: {codes.shape}")
     style = get_style(args.prompt, args.musiccoca, args.seed)
@@ -108,9 +94,7 @@ def render(args):
 
     if tokens.shape != (len(codes), 12):
         raise ValueError(f"unexpected generated token shape: {tokens.shape}")
-    # Flush the decoder's final frame using the last generated code as lookahead.
-    padded_tokens = np.pad(tokens, ((0, config.decoder_lookahead), (0, 0)), mode="edge")
-    samples = np.asarray(decode(params, jnp.asarray(padded_tokens[None])))[0]
+    samples = decode(tokens)
     if samples.shape != audio.shape or not np.isfinite(samples).all():
         raise ValueError(f"unexpected SpectroStream output: {samples.shape}")
     if not args.raw_timing:
@@ -126,7 +110,9 @@ if __name__ == "__main__":
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--bin", type=Path, required=True)
-    parser.add_argument("--checkpoint", type=Path, required=True)
+    codec = parser.add_mutually_exclusive_group(required=True)
+    codec.add_argument("--codec", type=Path, help="Native SpectroStream GGUF")
+    codec.add_argument("--checkpoint", type=Path, help="Use the upstream JAX codec for comparison")
     parser.add_argument("--gguf", type=Path, required=True)
     parser.add_argument("--backend", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--seed", type=int, default=0)
@@ -139,4 +125,7 @@ if __name__ == "__main__":
         parser.error("--prompt requires --musiccoca")
     if args.output.exists():
         parser.error("output already exists")
-    render(args)
+    if args.codec is not None:
+        render_native(args)
+    else:
+        render_reference(args)

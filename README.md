@@ -1,6 +1,6 @@
 # mrt.cpp
 
-Offline Magenta RealTime 3 inference in C++ and GGML. The FP32 transformer runs on CPU and CUDA and implements the conditioning encoder, temporal decoder with streaming cross-attention, and autoregressive depth decoder. The standalone executable consumes conditioning tokens and emits SpectroStream codes. The optional WAV wrapper runs the released JAX SpectroStream codec and can obtain style tokens through MusicCoCa/LiteRT.
+Offline Magenta RealTime 3 inference in C++ and GGML. The FP32 transformer runs on CPU and CUDA and implements the conditioning encoder, temporal decoder with streaming cross-attention, and autoregressive depth decoder. The native SpectroStream encoder and decoder run on the same backends. The executable accepts WAV files or conditioning tokens. The optional Python wrapper obtains text style tokens through MusicCoCa/LiteRT.
 
 The first target is the NVIDIA DGX Spark (GB10, compute capability 12.1). GGML is pinned to the revision used by the sibling sa3.cpp checkout on the Spark. The port follows the [MRT3 v3.0.0 release](https://github.com/magenta/magenta-realtime/tree/v3.0.0), including its inference-time temporal attention weights.
 
@@ -28,6 +28,7 @@ curl --fail --location --output models/mrt3_base.safetensors \
   'https://huggingface.co/google/magenta-realtime-3/resolve/d432ee581d834114ee99e1b11cca1b1d91f5b61b/checkpoints/mrt3_base.safetensors?download=true'
 echo '7cf961f6b16a21e51ed10832051a9a7f7147e0d869d54d16d040edb411ab1b96  models/mrt3_base.safetensors' | sha256sum -c
 python tools/convert-mrt3.py models/mrt3_base.safetensors models/magenta-realtime-3-base-F32.gguf
+python tools/convert-spectrostream.py models/mrt3_base.safetensors models/spectrostream-mrt3-F32.gguf
 ```
 
 The official model terms and weights are available from [Google DeepMind's model card](https://github.com/magenta/magenta-realtime/blob/v3.0.0/MODEL-MRT3.md).
@@ -54,26 +55,51 @@ The result contains 12 raw codes per line, one per output codebook. Use `--tempe
 
 ## Render a WAV
 
-For WAV rendering and parity checks, use the pinned upstream Python sources and install their runtime dependencies into the same environment.
+Run the transformer and SpectroStream from C++ with the two GGUF files.
+
+```sh
+build-cuda/bin/mrt-generate --wav models/magenta-realtime-3-base-F32.gguf \
+  models/spectrostream-mrt3-F32.gguf input.wav accompaniment.wav \
+  --backend cuda --role drums --seed 42
+```
+
+The WAV path accepts mono or stereo PCM or IEEE float RIFF files, resamples to 48 kHz, and writes a 16-bit stereo accompaniment stem. It preserves the resampled input length and starts the output 320 ms later to align the model's predictions with the source timeline. Use `--raw-timing` to retain the advance. Pass `--style-tokens FILE` with one row of 12 MusicCoCa codes to use a precomputed style. The omitted role and style are masked.
+
+For text prompting, use the upstream Python MusicCoCa with the native WAV executable. The wrapper can use the Spark's existing MRT2 MusicCoCa assets.
 
 ```sh
 git clone --depth 1 --branch v3.0.0 https://github.com/magenta/magenta-realtime.git .work/reference
-pip install 'sequence-layers>=0.3' flax jaxtyping soundfile scipy
-```
+pip install ai-edge-litert sentencepiece soundfile scipy librosa resampy
 
-Add `ai-edge-litert sentencepiece librosa resampy` for text prompts. Pass `--musiccoca` the directory containing the released MusicCoCa TFLite files. The Spark's existing MRT2 MusicCoCa resource directory works with this wrapper. With the prompt and resource flags omitted, the style is masked.
-
-```sh
-PYTHONPATH=.work/reference JAX_PLATFORMS=cpu python tools/render-wav.py input.wav accompaniment.wav \
+PYTHONPATH=.work/reference python tools/render-wav.py input.wav accompaniment.wav \
   --bin build-cuda/bin/mrt-generate --backend cuda \
-  --checkpoint models/mrt3_base.safetensors --gguf models/magenta-realtime-3-base-F32.gguf \
+  --codec models/spectrostream-mrt3-F32.gguf --gguf models/magenta-realtime-3-base-F32.gguf \
   --prompt "acoustic drum kit" --role drums \
   --musiccoca "$HOME/magenta-rt2-data/magenta-rt-v2/resources/musiccoca" --seed 42
 ```
 
-The wrapper writes a stereo 48 kHz accompaniment stem and adds 320 ms at the start to place the model's predictions on the source timeline. It pads the last input frame for codec processing and trims the result to the resampled source length. Use `--raw-timing` to keep the model's immediate output timing. WAV rendering currently buffers the clip for JAX codec processing.
+## Run SpectroStream separately
+
+```sh
+build-cuda/bin/mrt-codec encode models/spectrostream-mrt3-F32.gguf input.wav \
+  --backend cuda --levels 12 > codes.txt
+build-cuda/bin/mrt-codec decode models/spectrostream-mrt3-F32.gguf codes.txt reconstructed.wav \
+  --backend cuda --levels 12
+```
+
+Both modes support 1 through 64 RVQ levels. Encode defaults to 8 levels for MRT3 conditioning. Decode defaults to 12 levels for MRT3 output. The last encode frame is zero-padded. The decoder repeats the final code frame for lookahead and produces 1,920 samples per input frame. Use `--float` to inspect decoder PCM before integer conversion.
+
+The WAV and codec commands disable TF32 on CUDA unless `GGML_CUDA_TF32` is already set. TF32 can change the nearest RVQ code. Codec graphs process at most 64 new frames at a time, with past overlap and decoder lookahead. Forward and inverse FFTs use the Signalsmith library vendored by sa3.cpp. The STFT and WAV I/O run on the CPU, and GGML handles the codec convolutions and RVQ.
 
 ## Verify against upstream
+
+Clone the v3.0.0 tag into `.work/reference` as above. The JAX reference tools also use the source safetensors checkpoint.
+
+```sh
+pip install 'sequence-layers>=0.3' flax jaxtyping soundfile scipy
+```
+
+### Transformer
 
 The default 55-frame fixture crosses the 51-slot KV window and changes input codes and roles across frames. Forced feedback makes it possible to compare the complete output distribution at every depth step.
 
@@ -89,3 +115,21 @@ python tools/check-parity.py "$parity_dir/reference.f32" "$parity_dir/cuda.f32"
 ```
 
 On the Spark, both CPU and CUDA matched all 660 JAX greedy choices. The maximum absolute logit differences were 0.00030 on CPU and 0.00034 on CUDA. The reference runs the JAX model in FP32 with forced feedback. The shipping Apple runtime uses quantized MLX weights and its own sampling implementation.
+
+
+### SpectroStream
+
+Use a 48 kHz mono or stereo fixture with more than 64 frames to check the chunk boundary. The reference tool extracts the encoder codes and decodes a fixed test sequence so their errors can be checked independently.
+
+```sh
+fixture=$(mktemp -d .work/codec-parity.XXXXXX)
+PYTHONPATH=.work/reference JAX_PLATFORMS=cpu python tools/reference_spectrostream.py \
+  models/mrt3_base.safetensors input-48k.wav "$fixture"
+build-cuda/bin/mrt-codec encode models/spectrostream-mrt3-F32.gguf input-48k.wav \
+  --backend cuda > "$fixture/cuda-encoded.txt"
+build-cuda/bin/mrt-codec decode models/spectrostream-mrt3-F32.gguf "$fixture/decode-input.txt" \
+  "$fixture/cuda-decoded.wav" --backend cuda --float
+python tools/check-codec-parity.py "$fixture" "$fixture/cuda-encoded.txt" "$fixture/cuda-decoded.wav"
+```
+
+The four-second Spark fixture matched 800 of 800 encoder codes on each backend. The maximum absolute decoder error on this fixture was 0.0000242 on CPU and 0.0000373 on CUDA.

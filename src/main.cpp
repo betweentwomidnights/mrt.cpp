@@ -1,7 +1,9 @@
+#include "cli.h"
 #include "model.h"
+#include "spectrostream.h"
+#include "wav.h"
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -9,48 +11,85 @@
 #include <iostream>
 #include <numeric>
 #include <random>
-#include <sstream>
-#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
+using Clock = std::chrono::steady_clock;
+using mrt::number;
+using mrt::parse_row;
+
+constexpr std::array<const char *, 7> roles{{
+    "bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "bass+drums+other",
+}};
+
 void usage(std::ostream & out) {
     out << "Usage: mrt-generate MODEL.gguf FRAMES.txt [options]\n"
-        << "  --backend cpu|cuda     GGML backend (default cpu)\n"
-        << "  --threads N           CPU thread count (default 8)\n"
-        << "  --temperature T       Sampling temperature, 0 for greedy (default 1)\n"
-        << "  --top-k K             Top-k, 1 to 1024 (default 30)\n"
-        << "  --seed N              Sampling seed (default 0)\n"
-        << "  --force-tokens FILE   One row of 12 output codes per input frame\n"
-        << "  --logits FILE         Write post-softcap F32 logits for parity checks\n";
+        << "       mrt-generate --wav MODEL.gguf CODEC.gguf INPUT.wav OUTPUT.wav [options]\n"
+        << "  --backend cpu|cuda    GGML backend (default cpu)\n"
+        << "  --threads N          CPU thread count (default 8)\n"
+        << "  --temperature T      Sampling temperature, 0 for greedy (default 1)\n"
+        << "  --top-k K            Top-k, 1 to 1024 (default 30)\n"
+        << "  --seed N             Sampling seed (default 0)\n"
+        << "  --force-tokens FILE  Token mode: 12 output codes per input frame\n"
+        << "  --logits FILE        Token mode: record post-softcap FP32 logits\n"
+        << "  --role NAME          WAV mode: target role (e.g. bass, drums, other)\n"
+        << "  --style-tokens FILE  WAV mode: one row of 12 raw MusicCoCa codes\n"
+        << "  --raw-timing         WAV mode: retain the model's 320 ms advance\n";
 }
 
-template <typename T>
-T number(const std::string & value) {
-    T result{};
-    const auto end = value.data() + value.size();
-    const auto parsed = std::from_chars(value.data(), end, result);
-    if (parsed.ec != std::errc{} || parsed.ptr != end) {
-        throw std::runtime_error("invalid number: " + value);
-    }
-    return result;
-}
+struct Options {
+    std::string backend = "cpu";
+    std::string forced_path;
+    std::string logits_path;
+    std::string style_path;
+    float temperature = 1.0f;
+    int top_k = 30;
+    int threads = 8;
+    uint32_t seed = 0;
+    int role = -1;
+    bool raw_timing = false;
+};
 
-template <size_t N>
-std::array<int32_t, N> parse_row(const std::string & line, const std::string & location) {
-    std::array<int32_t, N> values{};
-    std::istringstream input(line);
-    for (auto & value : values) {
-        if (!(input >> value)) {
-            throw std::runtime_error(location + ": expected " + std::to_string(N) + " integers");
+Options options(int argc, char ** argv, int first, bool wav) {
+    Options result;
+    for (int i = first; i < argc; ++i) {
+        const std::string flag = argv[i];
+        if (wav && flag == "--raw-timing") {
+            result.raw_timing = true;
+            continue;
+        }
+        if (++i == argc) {
+            throw std::runtime_error("missing value for " + flag);
+        }
+        const std::string value = argv[i];
+        if (flag == "--backend") result.backend = value;
+        else if (flag == "--threads") result.threads = number<int>(value);
+        else if (flag == "--temperature") result.temperature = number<float>(value);
+        else if (flag == "--top-k") result.top_k = number<int>(value);
+        else if (flag == "--seed") result.seed = number<uint32_t>(value);
+        else if (!wav && flag == "--force-tokens") result.forced_path = value;
+        else if (!wav && flag == "--logits") result.logits_path = value;
+        else if (wav && flag == "--style-tokens") result.style_path = value;
+        else if (wav && flag == "--role") {
+            const auto role = std::find(roles.begin(), roles.end(), value);
+            if (role == roles.end()) {
+                throw std::runtime_error("invalid MRT3 role: " + value);
+            }
+            result.role = role - roles.begin();
+        } else {
+            throw std::runtime_error("unknown option: " + flag);
         }
     }
-    std::string extra;
-    if (input >> extra) {
-        throw std::runtime_error(location + ": expected exactly " + std::to_string(N) + " integers");
+    if (result.backend != "cpu" && result.backend != "cuda") {
+        throw std::runtime_error("backend must be cpu or cuda");
     }
-    return values;
+    if (result.threads < 1 || !std::isfinite(result.temperature) || result.temperature < 0
+        || result.top_k < 1 || result.top_k > mrt::codebook_size) {
+        throw std::runtime_error("invalid threads, temperature or top-k");
+    }
+    return result;
 }
 
 void check_condition(const mrt::Conditioning & row, size_t line) {
@@ -67,20 +106,173 @@ void check_condition(const mrt::Conditioning & row, size_t line) {
 }
 
 int sample(const mrt::Logits & logits, float temperature, int top_k, std::mt19937 & rng) {
+    if (temperature == 0 || top_k == 1) {
+        return std::max_element(logits.begin(), logits.end()) - logits.begin();
+    }
     std::array<int, mrt::codebook_size> order{};
     std::iota(order.begin(), order.end(), 0);
     std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int a, int b) {
         return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
     });
-    if (temperature == 0 || top_k == 1) {
-        return order[0];
-    }
     std::array<double, mrt::codebook_size> weights{};
     for (int i = 0; i < top_k; ++i) {
         weights[i] = std::exp((static_cast<double>(logits[order[i]]) - logits[order[0]]) / temperature);
     }
     std::discrete_distribution<int> draw(weights.begin(), weights.begin() + top_k);
     return order[draw(rng)];
+}
+
+mrt::Tokens generate_frame(mrt::Model & model, const mrt::Conditioning & condition,
+                           const Options & args, std::mt19937 & rng,
+                           const mrt::Tokens * forced = nullptr, std::ostream * logits_out = nullptr) {
+    model.begin_frame(condition);
+    mrt::Tokens tokens{};
+    for (int level = 0; level < mrt::output_levels; ++level) {
+        auto logits = model.depth_logits();
+        if (!std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); })) {
+            throw std::runtime_error("non-finite logits");
+        }
+        if (logits_out && !logits_out->write(reinterpret_cast<const char *>(logits.data()), sizeof(logits))) {
+            throw std::runtime_error("could not write logits");
+        }
+        const int override_token = forced ? (*forced)[level] : -1;
+        tokens[level] = override_token < 0 ? sample(logits, args.temperature, args.top_k, rng)
+                                           : override_token;
+        model.accept_token(tokens[level]);
+    }
+    return tokens;
+}
+
+double seconds_since(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+void report_generation(size_t frames, double elapsed) {
+    const auto duration = static_cast<double>(frames) * mrt::codec_frame_samples / mrt::codec_sample_rate;
+    std::cerr << frames << " frames in " << elapsed << " s after model load"
+              << " (" << elapsed / duration << "x audio duration)\n";
+}
+
+void run_tokens(const char * model_path, const char * frames_path, const Options & args) {
+    if (!args.logits_path.empty() && std::filesystem::exists(args.logits_path)) {
+        throw std::runtime_error("logits output already exists: " + args.logits_path);
+    }
+    std::ifstream frames(frames_path);
+    std::ifstream forced;
+    if (!args.forced_path.empty()) {
+        forced.open(args.forced_path);
+    }
+    if (!frames || (!args.forced_path.empty() && !forced)) {
+        throw std::runtime_error("could not open frame input or forced tokens");
+    }
+
+    std::string line;
+    if (!std::getline(frames, line)) {
+        throw std::runtime_error("expected at least one conditioning frame");
+    }
+    std::mt19937 rng(args.seed);
+    mrt::Model model(model_path, args.backend, args.threads);
+    std::ofstream logits_out;
+    if (!args.logits_path.empty()) {
+        logits_out.open(args.logits_path, std::ios::binary);
+        if (!logits_out) {
+            throw std::runtime_error("could not open logits output");
+        }
+    }
+
+    const auto start = Clock::now();
+    size_t frame = 0;
+    do {
+        ++frame;
+        const auto condition = parse_row<mrt::Conditioning{}.size()>(
+            line, "conditioning row " + std::to_string(frame));
+        check_condition(condition, frame);
+        mrt::Tokens override_tokens{};
+        if (forced.is_open()) {
+            if (!std::getline(forced, line)) {
+                throw std::runtime_error("forced tokens ended before conditioning");
+            }
+            override_tokens = parse_row<mrt::output_levels>(line, "forced row " + std::to_string(frame));
+            for (int token : override_tokens) {
+                if (token < -1 || token >= mrt::codebook_size) {
+                    throw std::runtime_error("invalid forced token at row " + std::to_string(frame));
+                }
+            }
+        }
+        const auto codes = generate_frame(model, condition, args, rng,
+            forced.is_open() ? &override_tokens : nullptr, logits_out.is_open() ? &logits_out : nullptr);
+        for (int level = 0; level < mrt::output_levels; ++level) {
+            std::cout << codes[level] << (level + 1 == mrt::output_levels ? '\n' : ' ');
+        }
+    } while (std::getline(frames, line));
+
+    if (!frames.eof() || !std::cout || (forced.is_open() && (std::getline(forced, line) || !forced.eof()))) {
+        throw std::runtime_error("frame I/O failure or extra forced token rows");
+    }
+    if (logits_out.is_open()) {
+        logits_out.close();
+        if (!logits_out) throw std::runtime_error("could not finish logits output");
+    }
+    report_generation(frame, seconds_since(start));
+}
+
+void run_wav(const char * model_path, const char * codec_path, const char * input_path,
+             const char * output_path, const Options & args) {
+    if (std::filesystem::exists(output_path)) {
+        throw std::runtime_error("WAV output already exists");
+    }
+    mrt::default_codec_precision(args.backend);
+    const auto audio = mrt::read_wav_48k(input_path);
+    std::array<int32_t, mrt::style_levels> style{};
+    style.fill(-1);
+    if (!args.style_path.empty()) {
+        std::ifstream input(args.style_path);
+        std::string line, extra;
+        if (!std::getline(input, line) || input >> extra || !input.eof()) {
+            throw std::runtime_error("expected one row of MusicCoCa style tokens");
+        }
+        style = parse_row<mrt::style_levels>(line, args.style_path);
+    }
+    mrt::Conditioning condition{};
+    std::copy(style.begin(), style.end(), condition.begin());
+    constexpr int control = mrt::style_levels + mrt::audio_levels;
+    condition[control] = args.role;
+    condition[control + 1] = 12;
+    condition[control + 2] = 6;
+    condition[control + 3] = 23;
+    check_condition(condition, 1);
+
+    const auto encode_start = Clock::now();
+    mrt::SpectroStream codec(codec_path, args.backend, args.threads);
+    const auto encoded = codec.encode(audio, mrt::audio_levels);
+    const size_t frames = encoded.size() / mrt::audio_levels;
+    std::cerr << "SpectroStream encode and codec load: " << seconds_since(encode_start) << " s\n";
+
+    std::vector<int32_t> generated;
+    generated.reserve(frames * mrt::output_levels);
+    {
+        std::mt19937 rng(args.seed);
+        mrt::Model model(model_path, args.backend, args.threads);
+        const auto start = Clock::now();
+        for (size_t frame = 0; frame < frames; ++frame) {
+            std::copy_n(encoded.data() + frame * mrt::audio_levels, mrt::audio_levels,
+                        condition.begin() + mrt::style_levels);
+            const auto codes = generate_frame(model, condition, args, rng);
+            generated.insert(generated.end(), codes.begin(), codes.end());
+        }
+        report_generation(frames, seconds_since(start));
+    }
+
+    const auto decode_start = Clock::now();
+    const auto decoded = codec.decode(generated, mrt::output_levels);
+    constexpr size_t anticipation = 8 * mrt::codec_frame_samples * 2;
+    const size_t shift = args.raw_timing ? 0 : std::min(anticipation, audio.size());
+    std::vector<float> output(audio.size());
+    for (size_t i = shift; i < output.size(); ++i) {
+        output[i] = 0.5f * decoded[i - shift];
+    }
+    mrt::write_wav_48k(output_path, output);
+    std::cerr << "SpectroStream decode and WAV write: " << seconds_since(decode_start) << " s\n";
 }
 
 }  // namespace
@@ -90,121 +282,21 @@ int main(int argc, char ** argv) {
         usage(std::cout);
         return 0;
     }
-    if (argc < 3) {
+    const bool wav = argc > 1 && std::string(argv[1]) == "--wav";
+    const int first_option = wav ? 6 : 3;
+    if (argc < first_option) {
         usage(std::cerr);
         return 2;
     }
-
     try {
-        std::string backend = "cpu";
-        std::string forced_path;
-        std::string logits_path;
-        float temperature = 1.0f;
-        int top_k = 30;
-        int threads = 8;
-        uint32_t seed = 0;
-        for (int i = 3; i < argc; ++i) {
-            const std::string flag = argv[i];
-            if (++i == argc) {
-                throw std::runtime_error("missing value for " + flag);
-            }
-            const std::string value = argv[i];
-            if (flag == "--backend") backend = value;
-            else if (flag == "--threads") threads = number<int>(value);
-            else if (flag == "--temperature") temperature = number<float>(value);
-            else if (flag == "--top-k") top_k = number<int>(value);
-            else if (flag == "--seed") seed = number<uint32_t>(value);
-            else if (flag == "--force-tokens") forced_path = value;
-            else if (flag == "--logits") logits_path = value;
-            else throw std::runtime_error("unknown option: " + flag);
+        const auto args = options(argc, argv, first_option, wav);
+        if (wav) {
+            run_wav(argv[2], argv[3], argv[4], argv[5], args);
+        } else {
+            run_tokens(argv[1], argv[2], args);
         }
-        if (backend != "cpu" && backend != "cuda") {
-            throw std::runtime_error("backend must be cpu or cuda");
-        }
-        if (threads < 1 || !std::isfinite(temperature) || temperature < 0
-            || top_k < 1 || top_k > mrt::codebook_size) {
-            throw std::runtime_error("invalid threads, temperature or top-k");
-        }
-        if (!logits_path.empty() && std::filesystem::exists(logits_path)) {
-            throw std::runtime_error("logits output already exists: " + logits_path);
-        }
-
-        std::ifstream frames(argv[2]);
-        std::ifstream forced;
-        if (!forced_path.empty()) {
-            forced.open(forced_path);
-        }
-        if (!frames || (!forced_path.empty() && !forced)) {
-            throw std::runtime_error("could not open frame input or forced tokens");
-        }
-
-        std::string line;
-        if (!std::getline(frames, line)) {
-            throw std::runtime_error("expected at least one conditioning frame");
-        }
-        std::mt19937 rng(seed);
-        mrt::Model model(argv[1], backend, threads);
-        std::ofstream logits_file;
-        if (!logits_path.empty()) {
-            logits_file.open(logits_path, std::ios::binary);
-            if (!logits_file) {
-                throw std::runtime_error("could not open logits output");
-            }
-        }
-
-        using Clock = std::chrono::steady_clock;
-        const auto start = Clock::now();
-        size_t frame = 0;
-        do {
-            ++frame;
-            auto condition = parse_row<mrt::Conditioning{}.size()>(line, "conditioning row " + std::to_string(frame));
-            check_condition(condition, frame);
-            mrt::Tokens override_tokens;
-            override_tokens.fill(-1);
-            if (forced.is_open()) {
-                if (!std::getline(forced, line)) {
-                    throw std::runtime_error("forced tokens ended before conditioning");
-                }
-                override_tokens = parse_row<mrt::output_levels>(line, "forced row " + std::to_string(frame));
-                for (int token : override_tokens) {
-                    if (token < -1 || token >= mrt::codebook_size) {
-                        throw std::runtime_error("invalid forced token at row " + std::to_string(frame));
-                    }
-                }
-            }
-            model.begin_frame(condition);
-
-            for (int level = 0; level < mrt::output_levels; ++level) {
-                auto logits = model.depth_logits();
-                if (!std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); })) {
-                    throw std::runtime_error("non-finite logits");
-                }
-                if (logits_file.is_open()
-                    && !logits_file.write(reinterpret_cast<const char *>(logits.data()), sizeof(logits))) {
-                    throw std::runtime_error("could not write logits");
-                }
-                const int token = override_tokens[level] < 0
-                    ? sample(logits, temperature, top_k, rng) : override_tokens[level];
-                model.accept_token(token);
-                std::cout << token << (level + 1 == mrt::output_levels ? '\n' : ' ');
-            }
-        } while (std::getline(frames, line));
-
-        if (!frames.eof() || !std::cout || (forced.is_open() && (std::getline(forced, line) || !forced.eof()))) {
-            throw std::runtime_error("frame I/O failure or extra forced token rows");
-        }
-        if (logits_file.is_open()) {
-            logits_file.close();
-            if (!logits_file) {
-                throw std::runtime_error("could not finish logits output");
-            }
-        }
-        const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
-        std::cerr << frame << " frames in " << elapsed << " s after model load"
-                  << " (" << elapsed / (0.04 * frame) << "x audio duration)\n";
-    } catch (const std::exception & e) {
-        std::cerr << "mrt-generate: " << e.what() << '\n';
+    } catch (const std::exception & error) {
+        std::cerr << "mrt-generate: " << error.what() << '\n';
         return 1;
     }
-    return 0;
 }
