@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#121714">
+  <title>MRT3 Live</title>
+  <link rel="stylesheet" href="/static/live.css">
+  <script type="module" src="/static/live.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> MRT3 Live</div>
+      <span id="connection" class="connection" data-state="waiting"><i></i><span>Connecting to Spark</span></span>
+    </header>
+    <section class="intro">
+      <div>
+        <h1>Live accompaniment</h1>
+        <p>Play into your mic or audio interface. Hear MRT3 respond from the Spark.</p>
+      </div>
+      <button id="transport" class="primary" disabled>Start session</button>
+    </section>
+    <div class="panels">
+      <section class="panel" aria-labelledby="audio-title">
+        <div class="heading">
+          <h2 id="audio-title">Audio</h2>
+          <button id="devices" class="quiet">Find devices</button>
+        </div>
+        <label for="input">Input device</label>
+        <select id="input" class="setup"><option value="">System default</option></select>
+        <label for="output">Output device</label>
+        <select id="output"><option value="">System default</option></select>
+        <div class="pair">
+          <div>
+            <label for="buffer">Playback buffer</label>
+            <select id="buffer" class="setup">
+              <option value="1">40 ms</option>
+              <option value="2" selected>80 ms</option>
+              <option value="3">120 ms</option>
+              <option value="4">160 ms</option>
+            </select>
+          </div>
+          <div>
+            <label for="volume">Accompaniment <output id="volume-value">70%</output></label>
+            <input id="volume" type="range" min="0" max="100" value="70">
+          </div>
+        </div>
+        <p class="hint">Use headphones to keep the accompaniment out of the mic.</p>
+      </section>
+      <section class="panel" aria-labelledby="style-title">
+        <div class="heading"><h2 id="style-title">Accompaniment</h2></div>
+        <label for="role">Role</label>
+        <select id="role" class="setup">
+          <option value="bass+drums+other">Full band</option>
+          <option value="bass+drums">Bass + drums</option>
+          <option value="bass+other">Bass + other</option>
+          <option value="drums+other">Drums + other</option>
+          <option value="bass">Bass</option>
+          <option value="drums">Drums</option>
+          <option value="other">Other</option>
+        </select>
+        <div class="pair prompts">
+          <div>
+            <label for="style-a">Style A</label>
+            <textarea id="style-a" class="setup" rows="2" maxlength="280" required>Jazz funk with electric bass, Rhodes and pocket drums</textarea>
+          </div>
+          <div>
+            <label for="style-b">Style B <span class="muted">optional</span></label>
+            <textarea id="style-b" class="setup" rows="2" maxlength="280">Analog synthwave with warm pads and a drum machine</textarea>
+          </div>
+        </div>
+        <label for="mix">Style blend <output id="mix-value">100% A · 0% B</output></label>
+        <input id="mix" type="range" min="0" max="100" value="0" aria-label="Style B weight">
+      </section>
+    </div>
+    <section class="panel monitor" aria-labelledby="monitor-title">
+      <div class="heading"><h2 id="monitor-title">Signal monitor</h2><span class="format">48 kHz · 40 ms blocks</span></div>
+      <div class="meter-row"><span>Mic input</span><meter id="input-level" min="0" max="1" value="0" aria-label="Microphone peak level"></meter></div>
+      <div class="meter-row"><span>MRT3 output</span><meter id="output-level" min="0" max="1" value="0" aria-label="Accompaniment peak level"></meter></div>
+      <dl>
+        <div><dt>Network + engine</dt><dd id="roundtrip">—</dd></div>
+        <div><dt>Playback underruns</dt><dd id="underruns">—</dd></div>
+      </dl>
+    </section>
+    <p id="message" class="message" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>

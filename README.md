@@ -1,6 +1,6 @@
 # mrt.cpp
 
-Offline Magenta RealTime 3 inference in C++ and GGML. The FP32 transformer runs on CPU and CUDA and implements the conditioning encoder, temporal decoder with streaming cross-attention, and autoregressive depth decoder. The native SpectroStream encoder and decoder run on the same backends. The executable accepts WAV files or conditioning tokens. The optional native MusicCoCa module supplies text and audio style prompts through the released LiteRT assets.
+Magenta RealTime 3 inference in C++ and GGML. The FP32 transformer runs on CPU and CUDA and implements the conditioning encoder, temporal decoder with streaming cross-attention, and autoregressive depth decoder. The native SpectroStream encoder and decoder run on the same backends. The executable accepts WAV files, live PCM, or conditioning tokens. The optional native MusicCoCa module supplies text and audio style prompts through the released LiteRT assets.
 
 The first target is the NVIDIA DGX Spark (GB10, compute capability 12.1). GGML is pinned to the revision used by the sibling sa3.cpp checkout on the Spark. The port follows the [MRT3 v3.0.0 release](https://github.com/magenta/magenta-realtime/tree/v3.0.0), including its inference-time temporal attention weights.
 
@@ -20,6 +20,30 @@ cmake --build build-cuda -j 4
 The depth decoder keeps one GGML graph per RVQ level so CUDA can replay it across frames. Set `GGML_CUDA_DISABLE_GRAPHS=1` before launch to measure direct dispatch with the same build.
 
 For Vulkan, install Vulkan development headers, `glslc`, and the SPIR-V Headers CMake package, then configure with `-DMRT_VULKAN=ON`. Select `--backend vulkan` at runtime. See [the benchmark and profiling commands](docs/BENCHMARKS.md).
+
+## Play live from a browser
+
+Build the CUDA image on the Spark after initializing the GGML submodule. The image builds MRT3 with CUDA Graphs and native MusicCoCa and uses the Q8_0 transformer by default. The model and MusicCoCa directories are mounted read-only.
+
+```sh
+docker build -t mrt-live:spark -f web/Dockerfile .
+musiccoca="$HOME/magenta-rt2-data/magenta-rt-v2/resources/musiccoca"
+docker run -d --init --gpus all --name mrt-live --restart unless-stopped \
+  -p 127.0.0.1:8765:8765 \
+  --mount "type=bind,source=$PWD/models,target=/models,readonly" \
+  --mount "type=bind,source=$musiccoca,target=/musiccoca,readonly" \
+  mrt-live:spark
+```
+
+Open a tunnel from the laptop and keep it running while you play.
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 spark-c7ca
+```
+
+Open [MRT3 Live](http://127.0.0.1:8765) in Edge or Chrome. Click **Find devices**, allow microphone access, and select your mic or interface. Choose the accompaniment role and style, then click **Start session**. Adjust the style blend and accompaniment volume while playing. Click **Stop session** to release the mic and the Spark session.
+
+The page plays the accompaniment through the selected output. Use headphones for the accompaniment and enable direct monitoring on your interface if you want to hear your input in the headphones. The default 80 ms browser buffer starts once a capture block is ready. The network and engine reading is the time from sending an input block to receiving the corresponding playback block through the tunnel. Playback underruns count missed browser audio blocks. To choose a different transformer, pass `-e MRT_MODEL=/models/<model>.gguf` to `docker run`.
 
 ## Convert the checkpoint
 

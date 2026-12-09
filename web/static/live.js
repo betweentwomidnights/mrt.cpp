@@ -1,0 +1,251 @@
+const ui = Object.fromEntries([
+  "connection", "transport", "input", "output", "buffer", "volume", "volume-value", "devices",
+  "role", "style-a", "style-b", "mix", "mix-value", "input-level", "output-level",
+  "roundtrip", "underruns", "message",
+].map(id => [id, document.getElementById(id)]));
+
+const media = navigator.mediaDevices;
+const canSelectOutput = typeof window.AudioContext?.prototype.setSinkId === "function";
+const setup = document.querySelectorAll(".setup");
+let session = null;
+let online = false;
+let checkingDevices = false;
+
+function status(state, label, message = "", error = false) {
+  ui.connection.dataset.state = state;
+  ui.connection.lastElementChild.textContent = label;
+  ui.message.textContent = message;
+  ui.message.dataset.error = error;
+}
+
+function buttons() {
+  for (const field of setup) field.disabled = Boolean(session) || checkingDevices;
+  ui.devices.disabled = Boolean(session) || checkingDevices || !media;
+  ui.output.disabled = !canSelectOutput;
+  ui.transport.disabled = !session && (!online || !media || checkingDevices);
+  ui.transport.dataset.running = Boolean(session);
+  ui.transport.textContent = session ? (session.live ? "Stop session" : "Cancel") : "Start session";
+  ui.mix.disabled = !ui["style-b"].value.trim();
+}
+
+async function checkConnection() {
+  try {
+    const response = await fetch("/health");
+    if (!response.ok) throw new Error();
+    const health = await response.json();
+    online = health.service === "mrt-live";
+    if (!online) throw new Error();
+    if (!session) status("ready", health.busy ? "Spark busy" : "Spark online");
+  } catch {
+    online = false;
+    if (!session) status("error", "Spark unavailable", "Check that the SSH tunnel and container are running.", true);
+  }
+  buttons();
+}
+
+function fillDevices(select, list, unnamed) {
+  const selected = select.value;
+  select.replaceChildren(new Option("System default", ""));
+  for (const device of list) {
+    if (device.deviceId && device.deviceId !== "default") {
+      select.add(new Option(device.label || unnamed + " " + select.options.length, device.deviceId));
+    }
+  }
+  select.value = [...select.options].some(option => option.value === selected) ? selected : "";
+}
+
+async function refreshDevices() {
+  if (!media) return;
+  const devices = await media.enumerateDevices();
+  fillDevices(ui.input, devices.filter(device => device.kind === "audioinput"), "Input");
+  fillDevices(ui.output, devices.filter(device => device.kind === "audiooutput"), "Output");
+}
+
+function microphone(deviceId) {
+  const audio = {
+    channelCount: { ideal: 2 },
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+  };
+  if (deviceId) audio.deviceId = { exact: deviceId };
+  return media.getUserMedia({ audio });
+}
+
+function releaseTracks(stream) {
+  for (const track of stream?.getTracks() ?? []) track.stop();
+}
+
+ui.devices.addEventListener("click", async () => {
+  checkingDevices = true;
+  buttons();
+  let stream;
+  try {
+    stream = await microphone("");
+    await refreshDevices();
+    status("ready", "Devices available");
+  } catch (error) {
+    status("error", "Cannot list devices", error.message, true);
+  } finally {
+    releaseTracks(stream);
+    checkingDevices = false;
+    buttons();
+  }
+});
+
+function stop(current, reason = "") {
+  if (session !== current) return;
+  session = null;
+  if (current.socket?.readyState < WebSocket.CLOSING) current.socket.close();
+  releaseTracks(current.stream);
+  if (current.context && current.context.state !== "closed") {
+    current.context.close().catch(console.error);
+  }
+  ui["input-level"].value = 0;
+  ui["output-level"].value = 0;
+  status(reason ? "error" : "ready", reason ? "Session ended" : "Spark online", reason, Boolean(reason));
+  buttons();
+}
+
+function mixValue() {
+  const percent = Number(ui.mix.value);
+  ui["mix-value"].value = (100 - percent) + "% A · " + percent + "% B";
+  return percent / 100;
+}
+
+function capture(current, data) {
+  if (session !== current || !current.live || current.socket.readyState !== WebSocket.OPEN) return;
+  if (current.pending.size >= 8) {
+    stop(current, "Audio fell more than eight blocks behind. Start a fresh session.");
+    return;
+  }
+  const mix = Number(ui.mix.value) / 100;
+  if (current.hasBlend && mix !== current.mix) {
+    current.socket.send(JSON.stringify({ type: "mix", value: mix }));
+    current.mix = mix;
+  }
+  const sequence = new DataView(data.packet).getUint32(0, true);
+  current.pending.set(sequence, performance.now());
+  current.socket.send(data.packet);
+  ui["input-level"].value = data.inputPeak;
+  ui["output-level"].value = data.outputPeak;
+  ui.underruns.textContent = data.underruns;
+}
+
+function connect(current, config) {
+  const url = new URL("/stream", location.href);
+  url.protocol = "ws:";
+  const socket = new WebSocket(url);
+  current.socket = socket;
+  socket.binaryType = "arraybuffer";
+  socket.onopen = () => socket.send(JSON.stringify(config));
+  socket.onerror = () => stop(current, "The Spark audio connection failed. Check the tunnel or close another active session.");
+  socket.onclose = () => stop(current, "The Spark audio connection closed.");
+  socket.onmessage = ({ data }) => {
+    if (session !== current) return;
+    if (typeof data === "string") {
+      const event = JSON.parse(data);
+      if (event.type === "loading") status("loading", "Warming up MRT3");
+      if (event.type === "error") stop(current, event.message);
+      if (event.type === "ready") {
+        current.live = true;
+        current.node.port.postMessage({ type: "start" });
+        status("live", "Live on Spark");
+        buttons();
+      }
+    } else {
+      if (data.byteLength !== 7684) {
+        stop(current, "The Spark returned an invalid audio block.");
+        return;
+      }
+      const sequence = new DataView(data).getUint32(0, true);
+      const sent = current.pending.get(sequence);
+      if (sent === undefined) {
+        stop(current, "The Spark returned an unexpected audio block.");
+        return;
+      }
+      current.pending.delete(sequence);
+      const elapsed = performance.now() - sent;
+      current.rtt = current.rtt === undefined ? elapsed : 0.9 * current.rtt + 0.1 * elapsed;
+      ui.roundtrip.textContent = current.rtt.toFixed(1) + " ms";
+      current.node.port.postMessage({ type: "audio", packet: data }, [data]);
+    }
+  };
+}
+
+async function start() {
+  if (session || !ui["style-a"].reportValidity()) return;
+  const prompts = [ui["style-a"].value.trim(), ui["style-b"].value.trim()].filter(Boolean);
+  if (!ui["style-a"].value.trim()) {
+    status("error", "Style A required", "Enter a prompt for Style A.", true);
+    return;
+  }
+  const config = { type: "start", role: ui.role.value, prompts, mix: mixValue() };
+  const current = { live: false, pending: new Map(), hasBlend: prompts.length === 2, mix: config.mix };
+  session = current;
+  status("loading", "Opening audio devices");
+  buttons();
+  ui.roundtrip.textContent = "—";
+  ui.underruns.textContent = "—";
+
+  try {
+    const context = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+    current.context = context;
+    if (context.sampleRate !== 48000) throw new Error("The browser could not start a 48 kHz audio context.");
+    await context.resume();
+    if (session !== current) return;
+    current.stream = await microphone(ui.input.value);
+    if (session !== current) {
+      releaseTracks(current.stream);
+      return;
+    }
+    current.stream.getAudioTracks()[0].addEventListener("ended", () => stop(current, "The input device was disconnected."));
+    await refreshDevices();
+    if (canSelectOutput && ui.output.value) await context.setSinkId(ui.output.value);
+    await context.audioWorklet.addModule("/static/duplex.js");
+    if (session !== current) return;
+    const node = new AudioWorkletNode(context, "mrt-duplex", {
+      outputChannelCount: [2], processorOptions: { bufferBlocks: Number(ui.buffer.value) },
+    });
+    current.node = node;
+    current.gain = context.createGain();
+    current.gain.gain.value = Number(ui.volume.value) / 100;
+    node.port.onmessage = ({ data }) => capture(current, data);
+    node.onprocessorerror = () => stop(current, "The browser audio processor stopped.");
+    context.createMediaStreamSource(current.stream).connect(node);
+    node.connect(current.gain).connect(context.destination);
+    connect(current, config);
+  } catch (error) {
+    stop(current, error.message);
+  }
+}
+
+ui.transport.addEventListener("click", () => session ? stop(session) : start());
+ui["style-b"].addEventListener("input", buttons);
+ui.mix.addEventListener("input", mixValue);
+ui.volume.addEventListener("input", () => {
+  ui["volume-value"].value = ui.volume.value + "%";
+  if (session?.gain) {
+    session.gain.gain.setTargetAtTime(Number(ui.volume.value) / 100, session.context.currentTime, 0.02);
+  }
+});
+ui.output.addEventListener("change", async () => {
+  if (!session?.context || !canSelectOutput) return;
+  const context = session.context;
+  try {
+    await context.setSinkId(ui.output.value);
+  } catch (error) {
+    ui.output.value = context.sinkId;
+    ui.message.textContent = error.message;
+  }
+});
+window.addEventListener("pagehide", () => { if (session) stop(session); });
+media?.addEventListener("devicechange", () => refreshDevices().catch(console.error));
+refreshDevices().catch(console.error);
+if (media && window.AudioContext) {
+  checkConnection();
+  setInterval(() => { if (!session && !online) checkConnection(); }, 5000);
+} else {
+  status("error", "Browser audio unavailable", "Open MRT3 Live at its localhost address in a browser with Web Audio.", true);
+  buttons();
+}

@@ -1,0 +1,14 @@
+**
+!CMakeLists.txt
+!src
+!src/**
+!vendor
+!vendor/**
+!ggml
+!ggml/**
+ggml/.git
+!web
+!web/Dockerfile
+!web/server.py
+!web/static
+!web/static/**
