@@ -69,3 +69,18 @@ The streaming codec retains causal convolution history on the backend, plus the 
 For an actual audio-device pipeline, pass `- -` in place of the WAV filenames. The pipe accepts and emits stereo 48 kHz signed 16-bit little-endian PCM. Set capture and playback buffering in the programs connected to the pipes. The Spark used for development had no ALSA capture device.
 
 Vulkan uses the same commands with the Vulkan build and `--backend vulkan`. The Spark benchmark selected the NVIDIA ICD and used the KHR cooperative-matrix shaders available with its shader compiler.
+
+## Measure PCM input and playback deadlines
+
+```sh
+python3 tools/benchmark-stream-pipe.py clip-60s.wav --jitter-ms 5 -- \
+  build-cuda/bin/mrt-generate --stream "$model" "$codec" - - \
+  --backend cuda --role bass+drums+other --musiccoca "$musiccoca" \
+  --prompt 'Jazz funk with electric bass and Rhodes' --seed 42
+```
+
+The benchmark warms the engine, then feeds a 48 kHz stereo PCM16 WAV as 40 ms capture blocks. It checks the independently scheduled output deadline for each block. The default deadline is 40 ms after the nominal end of each capture block. The CLI aligns output to input using MRT3's eight-frame prediction offset. The pipe measurement covers publication of the aligned playback block. Device capture and playback add their own buffering.
+
+The Spark processed 1,500 live-paced Q8_0 input blocks with up to 5 ms of simulated capture jitter and met every deadline. Publishing the queued output before computing future accompaniment reduced p95 pipe handoff time from 30.23 ms to 0.87 ms. The comparison used the same one-minute input and 40 ms playback buffer. A separate 4.013-second input produced byte-identical output before and after the change, including its last partial block.
+
+In a separate Nsight Systems trace of an eight-second Q8_0 CUDA render, the transformer took 22.1 ms per frame on average. The conditioning encoder and temporal decoder accounted for 12.2 ms, and the 12 depth steps accounted for 9.8 ms. SpectroStream encode and decode together took 9.1 ms per frame.

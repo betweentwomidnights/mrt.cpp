@@ -586,7 +586,6 @@ void stream_pipe(AccompanimentStream & stream) {
             const auto code = uint16_t(bytes[2*i]) | uint16_t(bytes[2*i + 1]) << 8;
             input[i] = int16_t(code) / 32768.0f;
         }
-        if (stream.push(input, pcm)) queue.push_back(pcm);
         bytes.fill(0);
         if (tick >= anticipation_frames && !queue.empty()) {
             for (size_t i = 0; i < n / 2; ++i) {
@@ -599,6 +598,9 @@ void stream_pipe(AccompanimentStream & stream) {
         }
         std::cout.write(reinterpret_cast<const char *>(bytes.data()), n).flush();
         if (!std::cout) throw std::runtime_error("could not write stereo s16le output");
+        // Playout is delayed by eight input frames, so the current output is
+        // already queued. Deliver it before computing future accompaniment.
+        if (stream.push(input, pcm)) queue.push_back(pcm);
         ++tick;
     }
     if (!std::cin.eof()) throw std::runtime_error("could not read stereo s16le input");
