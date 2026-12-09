@@ -1,0 +1,63 @@
+# MRT3 performance on DGX Spark
+
+The benchmark uses a 60-second WAV made by looping the 120 BPM companion-project fixture. The transformer pass runs 1,500 frames at 25 Hz with fixed conditioning and greedy sampling. The timing table excludes the first 60 frames. GGUF variants use the same checkpoint and differ in projection storage type. GPU allocations are from Nsight Systems CUDA memory events for a separate complete four-second WAV render, including codec buffers.
+
+| Backend | Projections | Transformer p50 | Transformer p95 | Peak CUDA allocations for WAV | Greedy matches vs FP32 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| CUDA | FP32 | 56.57 ms | 57.28 ms | 9.13 GiB | 660/660 |
+| CUDA | FP16 | 30.67 ms | 31.24 ms | 4.97 GiB | 659/660 |
+| CUDA | Q8_0 | 20.54 ms | 21.05 ms | 3.02 GiB | 621/660 |
+| Vulkan | Q8_0 | 28.85 ms | 31.70 ms | | |
+
+Greedy agreement uses a separate 55-frame forced-feedback fixture. Playback deadlines are evaluated with a separate paced WAV replay of the full streaming pipeline. A paced replay can measure processing delays and virtual underruns. Soundcard and OS I/O latency depends on the capture and playback setup.
+
+| Backend | Projections | Processing tick p95 | 320 ms deadlines missed |
+| --- | --- | ---: | ---: |
+| CUDA | FP16 | 38.61 ms | 0/1,492 |
+| CUDA | Q8_0 | 29.58 ms | 0/1,492 |
+| Vulkan | Q8_0 | 47.68 ms | 1,492/1,492 |
+
+On CUDA, p95 accompaniment readiness was 159.25 ms from the start of its source frame in FP16 and 150.12 ms in Q8_0. Vulkan's first tick included roughly 2.37 seconds of initialization, and the subsequent processing rate accumulated additional lag. Vulkan matched all 800 reference encoder codes on the codec parity fixture.
+
+## Reproduce the transformer timings
+
+Convert FP16 and Q8_0 GGUF files with `tools/convert-mrt3.py --outtype f16` or `--outtype q8_0`. The converter retains F32 embeddings, norms, biases and attention sinks.
+
+```sh
+run="$(mktemp -d .work/bench.XXXXXX)"
+model=models/magenta-realtime-3-base-Q8_0.gguf
+codec=models/spectrostream-mrt3-F32.gguf
+
+build-cuda/bin/mrt-codec encode "$codec" clip-60s.wav --backend cuda > "$run/input-codes.txt"
+# style.txt contains one row of 12 raw MusicCoCa codes. Role 1 selects drums.
+awk -v style="$(cat style.txt)" '{ print style, $0, "1 12 6 23" }' \
+  "$run/input-codes.txt" > "$run/conditioning.txt"
+
+GGML_CUDA_TF32=0 build-cuda/bin/mrt-generate "$model" "$run/conditioning.txt" \
+  --backend cuda --temperature 0 --stats "$run/cuda.csv" > "$run/tokens.txt"
+python tools/report-timings.py "$run/cuda.csv"
+```
+
+`--split-encoder` evaluates the conditioning encoder and temporal decoder as separate graphs for profiling. The regular benchmark retains the combined graph. With NVTX headers available, Nsight Systems labels frame, depth, sampling and logits-readback ranges.
+
+```sh
+head -125 "$run/conditioning.txt" > "$run/trace.txt"
+nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --cuda-memory-usage=true \
+  -o "$run/transformer" build-cuda/bin/mrt-generate "$model" "$run/trace.txt" \
+  --backend cuda --temperature 0 --split-encoder --stats "$run/split.csv" > "$run/trace-tokens.txt"
+```
+
+The FP32 trace spent about 91% of recorded GPU kernel time in matrix-vector kernels. CUDA API synchronization time includes the wait for those kernels. The separate logits readback averaged about 0.07 ms per frame on CUDA.
+
+## Reproduce the streaming replay
+
+```sh
+build-cuda/bin/mrt-generate --stream "$model" "$codec" clip-60s.wav "$run/stream.wav" \
+  --backend cuda --role drums --style-tokens style.txt --seed 42 --pace
+```
+
+The streaming codec retains causal convolution history on the backend, plus the STFT lookahead and inverse overlap state. It processes one 1,920-sample stereo frame at a time. The paced run reports missed 320 ms playback deadlines, p95 processing time per tick, and when each accompaniment frame was ready relative to its source frame. Late output frames are replaced with silence in the paced WAV.
+
+For an actual audio-device pipeline, pass `- -` in place of the WAV filenames. The pipe accepts and emits stereo 48 kHz signed 16-bit little-endian PCM. Set capture and playback buffering in the programs connected to the pipes. The Spark used for development had no ALSA capture device.
+
+Vulkan uses the same commands with the Vulkan build and `--backend vulkan`. The Spark benchmark selected the NVIDIA ICD and used the KHR cooperative-matrix shaders available with its shader compiler.

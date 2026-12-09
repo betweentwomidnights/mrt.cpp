@@ -4,11 +4,15 @@
 #include "musiccoca.h"
 #endif
 #include "spectrostream.h"
+#include "profile.h"
 #include "wav.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <deque>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -17,12 +21,18 @@
 #include <random>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
 using mrt::number;
 using mrt::parse_row;
+
+constexpr size_t anticipation_frames = 8;
 
 constexpr std::array<const char *, 7> roles{{
     "bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "bass+drums+other",
@@ -31,13 +41,17 @@ constexpr std::array<const char *, 7> roles{{
 void usage(std::ostream & out) {
     out << "Usage: mrt-generate MODEL.gguf FRAMES.txt [options]\n"
         << "       mrt-generate --wav MODEL.gguf CODEC.gguf INPUT.wav OUTPUT.wav [options]\n"
-        << "  --backend cpu|cuda    GGML backend (default cpu)\n"
+        << "       mrt-generate --stream MODEL.gguf CODEC.gguf INPUT.wav OUTPUT.wav [--pace] [options]\n"
+        << "       mrt-generate --stream MODEL.gguf CODEC.gguf - - [options]\n"
+        << "  --backend cpu|cuda|vulkan  GGML backend (default cpu)\n"
         << "  --threads N          CPU thread count (default 8)\n"
         << "  --temperature T      Sampling temperature, 0 for greedy (default 1)\n"
         << "  --top-k K            Top-k, 1 to 1024 (default 30)\n"
         << "  --seed N             Sampling seed (default 0)\n"
         << "  --force-tokens FILE  Token mode: 12 output codes per input frame\n"
         << "  --logits FILE        Token mode: record post-softcap FP32 logits\n"
+        << "  --stats FILE         Token mode: per-frame timings as CSV\n"
+        << "  --split-encoder      Time the encoder and temporal decoder separately\n"
         << "  --role NAME          WAV mode: target role (e.g. bass, drums, other)\n"
         << "  --style-tokens FILE  WAV mode: one row of 12 raw MusicCoCa codes\n"
 #ifdef MRT_HAS_MUSICCOCA
@@ -53,6 +67,7 @@ struct Options {
     std::string backend = "cpu";
     std::string forced_path;
     std::string logits_path;
+    std::string stats_path;
     std::string style_path;
     std::optional<std::string> prompt;
     std::string style_audio;
@@ -63,19 +78,29 @@ struct Options {
     uint32_t seed = 0;
     int role = -1;
     bool raw_timing = false;
+    bool split_encoder = false;
+    bool pace = false;
     bool style_mapper = true;
 };
 
-Options options(int argc, char ** argv, int first, bool wav) {
+Options options(int argc, char ** argv, int first, bool wav, bool stream) {
     Options result;
     for (int i = first; i < argc; ++i) {
         const std::string flag = argv[i];
+        if (stream && flag == "--pace") {
+            result.pace = true;
+            continue;
+        }
         if (wav && flag == "--raw-timing") {
             result.raw_timing = true;
             continue;
         }
         if (wav && flag == "--no-style-mapper") {
             result.style_mapper = false;
+            continue;
+        }
+        if (!wav && flag == "--split-encoder") {
+            result.split_encoder = true;
             continue;
         }
         if (++i == argc) {
@@ -89,6 +114,7 @@ Options options(int argc, char ** argv, int first, bool wav) {
         else if (flag == "--seed") result.seed = number<uint32_t>(value);
         else if (!wav && flag == "--force-tokens") result.forced_path = value;
         else if (!wav && flag == "--logits") result.logits_path = value;
+        else if (!wav && flag == "--stats") result.stats_path = value;
         else if (wav && flag == "--style-tokens") result.style_path = value;
         else if (wav && flag == "--prompt") result.prompt = value;
         else if (wav && flag == "--style-audio") result.style_audio = value;
@@ -103,8 +129,8 @@ Options options(int argc, char ** argv, int first, bool wav) {
             throw std::runtime_error("unknown option: " + flag);
         }
     }
-    if (result.backend != "cpu" && result.backend != "cuda") {
-        throw std::runtime_error("backend must be cpu or cuda");
+    if (result.backend != "cpu" && result.backend != "cuda" && result.backend != "vulkan") {
+        throw std::runtime_error("backend must be cpu, cuda or vulkan");
     }
     if (result.threads < 1 || !std::isfinite(result.temperature) || result.temperature < 0
         || result.top_k < 1 || result.top_k > mrt::codebook_size) {
@@ -126,6 +152,9 @@ Options options(int argc, char ** argv, int first, bool wav) {
     }
     if (!result.style_mapper && !result.prompt.has_value()) {
         throw std::runtime_error("--no-style-mapper requires --prompt");
+    }
+    if (result.pace && result.raw_timing) {
+        throw std::runtime_error("paced playback uses the model's accompaniment offset");
     }
     return result;
 }
@@ -162,11 +191,14 @@ int sample(const mrt::Logits & logits, float temperature, int top_k, std::mt1993
 
 mrt::Tokens generate_frame(mrt::Model & model, const mrt::Conditioning & condition,
                            const Options & args, std::mt19937 & rng,
-                           const mrt::Tokens * forced = nullptr, std::ostream * logits_out = nullptr) {
-    model.begin_frame(condition);
+                           const mrt::Tokens * forced = nullptr, std::ostream * logits_out = nullptr,
+                           mrt::FrameTiming * timing = nullptr) {
+    mrt::ProfileRange profile("mrt.frame");
+    model.begin_frame(condition, timing, args.split_encoder);
     mrt::Tokens tokens{};
     for (int level = 0; level < mrt::output_levels; ++level) {
-        auto logits = model.depth_logits();
+        auto logits = model.depth_logits(timing);
+        mrt::ProfileRange sample_profile("mrt.sample");
         if (!std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); })) {
             throw std::runtime_error("non-finite logits");
         }
@@ -195,6 +227,12 @@ void run_tokens(const char * model_path, const char * frames_path, const Options
     if (!args.logits_path.empty() && std::filesystem::exists(args.logits_path)) {
         throw std::runtime_error("logits output already exists: " + args.logits_path);
     }
+    const bool same_outputs = !args.stats_path.empty() && !args.logits_path.empty() &&
+        std::filesystem::absolute(args.stats_path).lexically_normal() ==
+        std::filesystem::absolute(args.logits_path).lexically_normal();
+    if (!args.stats_path.empty() && (std::filesystem::exists(args.stats_path) || same_outputs)) {
+        throw std::runtime_error("stats output already exists or is the logits output: " + args.stats_path);
+    }
     std::ifstream frames(frames_path);
     std::ifstream forced;
     if (!args.forced_path.empty()) {
@@ -217,6 +255,12 @@ void run_tokens(const char * model_path, const char * frames_path, const Options
             throw std::runtime_error("could not open logits output");
         }
     }
+    std::ofstream stats;
+    if (!args.stats_path.empty()) {
+        stats.open(args.stats_path);
+        stats << "frame,frame_ms,encoder_temporal_ms,encoder_ms,temporal_ms,depth_ms,readback_ms,sample_ms\n";
+        if (!stats) throw std::runtime_error("could not open stats output");
+    }
 
     const auto start = Clock::now();
     size_t frame = 0;
@@ -237,8 +281,19 @@ void run_tokens(const char * model_path, const char * frames_path, const Options
                 }
             }
         }
+        mrt::FrameTiming timing;
+        const auto frame_start = Clock::now();
         const auto codes = generate_frame(model, condition, args, rng,
-            forced.is_open() ? &override_tokens : nullptr, logits_out.is_open() ? &logits_out : nullptr);
+            forced.is_open() ? &override_tokens : nullptr, logits_out.is_open() ? &logits_out : nullptr,
+            stats.is_open() ? &timing : nullptr);
+        if (stats.is_open()) {
+            const auto total = seconds_since(frame_start) * 1000.0;
+            const auto accounted = timing.encoder_temporal_ms + timing.encoder_ms + timing.temporal_ms
+                                 + timing.depth_ms + timing.readback_ms;
+            stats << frame << ',' << total << ',' << timing.encoder_temporal_ms << ',' << timing.encoder_ms
+                  << ',' << timing.temporal_ms << ',' << timing.depth_ms << ',' << timing.readback_ms
+                  << ',' << total - accounted << '\n';
+        }
         for (int level = 0; level < mrt::output_levels; ++level) {
             std::cout << codes[level] << (level + 1 == mrt::output_levels ? '\n' : ' ');
         }
@@ -251,16 +306,17 @@ void run_tokens(const char * model_path, const char * frames_path, const Options
         logits_out.close();
         if (!logits_out) throw std::runtime_error("could not finish logits output");
     }
+    if (stats.is_open()) {
+        stats.close();
+        if (!stats) throw std::runtime_error("could not finish stats output");
+        const auto memory = model.memory();
+        std::cerr << "GGML buffers (bytes): weights=" << memory.weights << " kv=" << memory.kv_state
+                  << " graph=" << memory.graph_scratch << '\n';
+    }
     report_generation(frame, seconds_since(start));
 }
 
-void run_wav(const char * model_path, const char * codec_path, const char * input_path,
-             const char * output_path, const Options & args) {
-    if (std::filesystem::exists(output_path)) {
-        throw std::runtime_error("WAV output already exists");
-    }
-    mrt::default_codec_precision(args.backend);
-    const auto audio = mrt::read_wav_48k(input_path);
+mrt::Conditioning wav_conditioning(const Options & args) {
     std::array<int32_t, mrt::style_levels> style{};
     style.fill(-1);
 #ifdef MRT_HAS_MUSICCOCA
@@ -289,7 +345,17 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
     condition[control + 2] = 6;
     condition[control + 3] = 23;
     check_condition(condition, 1);
+    return condition;
+}
 
+void run_wav(const char * model_path, const char * codec_path, const char * input_path,
+             const char * output_path, const Options & args) {
+    if (std::filesystem::exists(output_path)) {
+        throw std::runtime_error("WAV output already exists");
+    }
+    mrt::default_codec_precision(args.backend);
+    const auto audio = mrt::read_wav_48k(input_path);
+    auto condition = wav_conditioning(args);
     const auto encode_start = Clock::now();
     mrt::SpectroStream codec(codec_path, args.backend, args.threads);
     const auto encoded = codec.encode(audio, mrt::audio_levels);
@@ -313,7 +379,7 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
 
     const auto decode_start = Clock::now();
     const auto decoded = codec.decode(generated, mrt::output_levels);
-    constexpr size_t anticipation = 8 * mrt::codec_frame_samples * 2;
+    constexpr size_t anticipation = anticipation_frames * mrt::codec_frame_samples * 2;
     const size_t shift = args.raw_timing ? 0 : std::min(anticipation, audio.size());
     std::vector<float> output(audio.size());
     for (size_t i = shift; i < output.size(); ++i) {
@@ -323,6 +389,166 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
     std::cerr << "SpectroStream decode and WAV write: " << seconds_since(decode_start) << " s\n";
 }
 
+
+class AccompanimentStream {
+public:
+    AccompanimentStream(const char * model_path, const char * codec_path,
+                        const Options & args, const mrt::Conditioning & condition)
+        : args_(args), condition_(condition), rng_(args.seed),
+          codec_(codec_path, args.backend, args.threads), model_(model_path, args.backend, args.threads) {}
+
+    bool push(const mrt::PCMFrame & input, mrt::PCMFrame & result) {
+        mrt::InputCodes codes{};
+        {
+            mrt::ProfileRange profile("mrt.codec_encode");
+            if (!codec_.encode_frame(input, codes)) return false;
+        }
+        std::copy(codes.begin(), codes.end(), condition_.begin() + mrt::style_levels);
+        last_ = generate_frame(model_, condition_, args_, rng_);
+        mrt::ProfileRange profile("mrt.codec_decode");
+        return codec_.decode_frame(last_, result);
+    }
+
+    bool flush_decoder(mrt::PCMFrame & result) {
+        return codec_.decode_frame(last_, result);
+    }
+
+private:
+    const Options & args_;
+    mrt::Conditioning condition_;
+    std::mt19937 rng_;
+    mrt::SpectroStream codec_;
+    mrt::Model model_;
+    mrt::OutputCodes last_{};
+};
+
+void stream_file(AccompanimentStream & stream, const std::vector<float> & input,
+                 const char * output_path, const Options & args) {
+    constexpr size_t frame_samples = mrt::PCMFrame{}.size();
+    constexpr auto period = std::chrono::milliseconds(40);
+    const size_t frames = (input.size() - 1) / frame_samples + 1;
+    const size_t offset = args.raw_timing ? 0 : anticipation_frames;
+    size_t decoded = 0, misses = 0, scheduled = 0;
+    double max_late = 0, max_processing = 0;
+    std::vector<double> tick_times, ready_times;
+    tick_times.reserve(frames);
+    ready_times.reserve(frames);
+    std::vector<float> output(input.size());
+    mrt::PCMFrame pcm{};
+    const auto start = Clock::now();
+
+    auto write_frame = [&] {
+        const auto source_frame = decoded++;
+        const size_t slot = source_frame + offset;
+        if (slot >= frames) return;
+        const size_t first = slot * frame_samples;
+        const size_t count = std::min(frame_samples, output.size() - first);
+        ++scheduled;
+        if (args.pace) {
+            const auto ready = Clock::now();
+            const auto source = start + period * static_cast<int64_t>(source_frame);
+            const auto deadline = start + period * static_cast<int64_t>(slot);
+            ready_times.push_back(std::chrono::duration<double, std::milli>(ready - source).count());
+            const auto lateness = std::chrono::duration<double, std::milli>(ready - deadline).count();
+            if (lateness > 0) {
+                ++misses;
+                max_late = std::max(max_late, lateness);
+                return;
+            }
+        }
+        std::transform(pcm.begin(), pcm.begin() + count, output.begin() + first,
+                       [](float sample) { return sample * 0.5f; });
+    };
+
+    for (size_t i = 0; i < frames; ++i) {
+        if (args.pace) std::this_thread::sleep_until(start + period * static_cast<int64_t>(i + 1));
+        mrt::PCMFrame frame{};
+        const size_t first = i * frame_samples;
+        const size_t count = std::min(frame_samples, input.size() - first);
+        std::copy_n(input.data() + first, count, frame.begin());
+        const auto step = Clock::now();
+        if (stream.push(frame, pcm)) write_frame();
+        const auto time_ms = seconds_since(step) * 1000.0;
+        max_processing = std::max(max_processing, time_ms);
+        tick_times.push_back(time_ms);
+    }
+    if (stream.push(mrt::PCMFrame{}, pcm)) write_frame();
+    if (stream.flush_decoder(pcm)) write_frame();
+    if (decoded != frames) throw std::runtime_error("streaming codec produced an unexpected frame count");
+    const auto elapsed = seconds_since(start);
+    mrt::write_wav_48k(output_path, output);
+    if (args.pace) {
+        std::cerr << misses << '/' << scheduled << " playback deadlines missed, "
+                  << max_late << " ms maximum lateness, " << max_processing << " ms slowest processing tick\n";
+        auto p95 = [](std::vector<double> & times) {
+            if (times.empty()) return 0.0;
+            const auto at = times.begin() + (times.size() - 1) * 95 / 100;
+            std::nth_element(times.begin(), at, times.end());
+            return *at;
+        };
+        std::cerr << "p95 processing tick " << p95(tick_times) << " ms, p95 PCM ready "
+                  << p95(ready_times) << " ms from input frame start, playout offset "
+                  << period.count() * anticipation_frames << " ms\n";
+    }
+    std::cerr << frames << " streaming frames in " << elapsed << " s after model load\n";
+}
+
+void stream_pipe(AccompanimentStream & stream) {
+#ifdef _WIN32
+    if (_setmode(_fileno(stdin), _O_BINARY) < 0 || _setmode(_fileno(stdout), _O_BINARY) < 0) {
+        throw std::runtime_error("could not configure binary audio pipes");
+    }
+#endif
+    constexpr size_t values = mrt::PCMFrame{}.size();
+    std::deque<mrt::PCMFrame> queue;
+    std::array<uint8_t, values * 2> bytes{};
+    size_t tick = 0;
+    while (std::cin.read(reinterpret_cast<char *>(bytes.data()), bytes.size()) || std::cin.gcount()) {
+        const size_t n = std::cin.gcount();
+        if (n % 4 || std::cin.bad()) throw std::runtime_error("invalid stereo s16le input");
+        mrt::PCMFrame input{}, pcm{};
+        for (size_t i = 0; i < n / 2; ++i) {
+            const auto code = uint16_t(bytes[2*i]) | uint16_t(bytes[2*i + 1]) << 8;
+            input[i] = int16_t(code) / 32768.0f;
+        }
+        if (stream.push(input, pcm)) queue.push_back(pcm);
+        bytes.fill(0);
+        if (tick >= anticipation_frames && !queue.empty()) {
+            for (size_t i = 0; i < n / 2; ++i) {
+                const auto value = std::clamp(0.5f * queue.front()[i], -1.0f, 1.0f);
+                const auto sample = static_cast<uint16_t>(std::min(std::lround(value * 32768.0f), 32767L));
+                bytes[2*i] = sample & 255;
+                bytes[2*i + 1] = sample >> 8;
+            }
+            queue.pop_front();
+        }
+        std::cout.write(reinterpret_cast<const char *>(bytes.data()), n).flush();
+        if (!std::cout) throw std::runtime_error("could not write stereo s16le output");
+        ++tick;
+    }
+    if (!std::cin.eof()) throw std::runtime_error("could not read stereo s16le input");
+}
+
+void run_stream(const char * model_path, const char * codec_path, const char * input_path,
+                const char * output_path, const Options & args) {
+    const bool pipe = std::string(input_path) == "-" && std::string(output_path) == "-";
+    if ((!pipe && (std::string(input_path) == "-" || std::string(output_path) == "-")) ||
+        (pipe && (args.pace || args.raw_timing))) {
+        throw std::runtime_error("use two WAV paths or both '-' for stereo 48 kHz s16le streaming");
+    }
+    if (!pipe && std::filesystem::exists(output_path)) {
+        throw std::runtime_error("WAV output already exists");
+    }
+    mrt::default_codec_precision(args.backend);
+    const auto condition = wav_conditioning(args);
+    AccompanimentStream stream(model_path, codec_path, args, condition);
+    if (pipe) {
+        stream_pipe(stream);
+    } else {
+        stream_file(stream, mrt::read_wav_48k(input_path), output_path, args);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -330,15 +556,18 @@ int main(int argc, char ** argv) {
         usage(std::cout);
         return 0;
     }
+    const bool stream = argc > 1 && std::string(argv[1]) == "--stream";
     const bool wav = argc > 1 && std::string(argv[1]) == "--wav";
-    const int first_option = wav ? 6 : 3;
+    const int first_option = wav || stream ? 6 : 3;
     if (argc < first_option) {
         usage(std::cerr);
         return 2;
     }
     try {
-        const auto args = options(argc, argv, first_option, wav);
-        if (wav) {
+        const auto args = options(argc, argv, first_option, wav || stream, stream);
+        if (stream) {
+            run_stream(argv[2], argv[3], argv[4], argv[5], args);
+        } else if (wav) {
             run_wav(argv[2], argv[3], argv[4], argv[5], args);
         } else {
             run_tokens(argv[1], argv[2], args);

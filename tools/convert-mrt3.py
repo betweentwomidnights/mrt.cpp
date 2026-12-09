@@ -7,7 +7,8 @@ from pathlib import Path
 import re
 import tempfile
 
-from gguf import GGUFWriter
+from gguf import GGUFWriter, GGMLQuantizationType, quantize
+from gguf.quants import quant_shape_to_byte_shape
 import numpy as np
 from safetensors import safe_open
 
@@ -57,7 +58,16 @@ def gguf_name(key: str) -> str:
     return name
 
 
-def export(source: Path, output: Path):
+def weight_format(key: str, output_type: str):
+    # Keep embeddings, norm scales, biases and attention sinks in F32.
+    if not key.endswith("/kernel") or output_type == "f32":
+        return np.dtype("float32"), None
+    if output_type == "f16":
+        return np.dtype("float16"), None
+    return np.dtype("uint8"), GGMLQuantizationType.Q8_0
+
+
+def export(source: Path, output: Path, output_type: str = "f32"):
     if output.exists():
         raise FileExistsError(output)
     with safe_open(source, framework="numpy") as weights:
@@ -73,6 +83,7 @@ def export(source: Path, output: Path):
             writer.add_name("Magenta RealTime 3 Base")
             writer.add_string("mrt3.checkpoint.revision", CHECKPOINT_REVISION)
             writer.add_uint32("mrt3.layout_version", 1)
+            writer.add_string("mrt3.projection_encoding", output_type)
             for key in names:
                 tensor = weights.get_slice(key)
                 shape = tuple(tensor.get_shape())
@@ -85,8 +96,11 @@ def export(source: Path, output: Path):
                         shape = (math.prod(shape[1:]), shape[0])
                     else:
                         shape = (shape[0], math.prod(shape[1:]))
-                writer.add_tensor_info(gguf_name(key), shape, np.dtype("float32"),
-                                       math.prod(shape) * 4)
+                dtype, quant_type = weight_format(key, output_type)
+                if quant_type is not None:
+                    shape = quant_shape_to_byte_shape(shape, quant_type)
+                writer.add_tensor_info(gguf_name(key), shape, dtype,
+                                       math.prod(shape) * dtype.itemsize, quant_type)
 
             try:
                 writer.write_header_to_file()
@@ -99,7 +113,10 @@ def export(source: Path, output: Path):
                         # JAX's head output projections are already [output, input].
                         if not key.endswith("/output_projection/kernel"):
                             tensor = tensor.T
-                    writer.write_tensor_data(np.ascontiguousarray(tensor))
+                    dtype, quant_type = weight_format(key, output_type)
+                    if quant_type is not None:
+                        tensor = quantize(np.ascontiguousarray(tensor), quant_type)
+                    writer.write_tensor_data(np.ascontiguousarray(tensor, dtype=dtype))
             finally:
                 writer.close()
 
@@ -111,5 +128,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("gguf", type=Path)
+    parser.add_argument("--outtype", choices=("f32", "f16", "q8_0"), default="f32",
+                        help="storage type for transformer projections")
     args = parser.parse_args()
-    export(args.checkpoint, args.gguf)
+    export(args.checkpoint, args.gguf, args.outtype)

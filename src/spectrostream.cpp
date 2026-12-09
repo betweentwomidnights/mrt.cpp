@@ -8,6 +8,7 @@
 #include <cmath>
 #include <complex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace mrt {
 namespace {
@@ -81,12 +82,17 @@ struct STFT {
 
     // The decoder's lookahead crops features before overlap-add. The OLA
     // itself starts with a zero overlap and discards its final hop of tail.
-    std::vector<float> synthesize(const std::vector<float> & features, int hops, int crop) {
+    std::vector<float> synthesize(const std::vector<float> & features, int hops, int crop,
+                                  std::array<float, hop * 2> * tail = nullptr) {
         std::vector<float> audio(size_t(hops - crop) * hop * 2);
         std::array<float, fft_size> samples{};
         std::array<std::complex<float>, bins> spectrum{};
         const size_t plane = size_t(bins) * hops;
         const size_t count = audio.size() / 2;
+        if (tail) {
+            std::copy(tail->begin(), tail->end(), audio.begin());
+            tail->fill(0);
+        }
         for (int t = crop; t < hops; ++t) {
             const size_t start = size_t(t - crop) * hop;
             for (int ch = 0; ch < 2; ++ch) {
@@ -96,8 +102,14 @@ struct STFT {
                 }
                 spectrum[0].imag(0);
                 fft.ifft(spectrum.data(), samples.data());
-                for (int i = 0; i < fft_size && start + i < count; ++i) {
-                    audio[2 * (start + i) + ch] += samples[i] * synthesis[i];
+                for (int i = 0; i < fft_size; ++i) {
+                    const auto sample = samples[i] * synthesis[i];
+                    const auto at = start + i;
+                    if (at < count) {
+                        audio[2 * at + ch] += sample;
+                    } else if (tail) {
+                        (*tail)[2 * (at - count) + ch] += sample;
+                    }
                 }
             }
         }
@@ -143,6 +155,22 @@ std::string resample_name(const std::string & prefix, Stride stride, bool up) {
         + "x" + std::to_string(std::max(3, 2 * stride.freq)) + (up ? "" : "_a");
 }
 
+struct History {
+    Context ctx{nullptr, ggml_free};
+    Buffer buffer{nullptr, ggml_backend_buffer_free};
+    Tensor * tensor = nullptr;
+};
+
+using Histories = std::unordered_map<std::string, History>;
+
+struct CodecGraph {
+    Graph & graph;
+    Histories * histories = nullptr;
+    int side = 2;
+
+    ggml_context * ctx() const { return graph.ctx.get(); }
+};
+
 }  // namespace
 
 struct SpectroStream::Impl {
@@ -152,6 +180,12 @@ struct SpectroStream::Impl {
     std::vector<uint8_t> arena = graph_arena();
     STFT stft;
     const bool cuda;
+    Histories encoder_history;
+    Histories decoder_history;
+    PCMFrame pending_pcm{};
+    std::array<float, hop * 2> synthesis_tail{};
+    bool encoder_primed = false;
+    bool decoder_primed = false;
 
     Impl(const std::string & path, const std::string & device, int threads)
         : backend(open_backend(device, threads)),
@@ -183,9 +217,30 @@ struct SpectroStream::Impl {
         return y;
     }
 
+    Tensor * prepend_history(CodecGraph & build, Tensor * x, int count, const std::string & name) {
+        auto * ctx = build.ctx();
+        auto & history = (*build.histories)[name + "." + std::to_string(build.side)];
+        if (!history.tensor) {
+            history.ctx.reset(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+            auto * tensor = ggml_new_tensor_3d(history.ctx.get(), GGML_TYPE_F32, x->ne[0], count, x->ne[2]);
+            history.buffer.reset(ggml_backend_alloc_ctx_tensors(history.ctx.get(), backend.get()));
+            if (!history.buffer) {
+                throw std::runtime_error("could not allocate SpectroStream convolution history");
+            }
+            ggml_backend_buffer_clear(history.buffer.get(), 0);
+            history.tensor = tensor;
+        }
+        auto * padded = ggml_concat(ctx, history.tensor, x, 1);
+        auto * tail = ggml_view_3d(ctx, padded, x->ne[0], count, x->ne[2],
+                                   padded->nb[1], padded->nb[2], x->ne[1] * padded->nb[1]);
+        build.graph.append(ggml_cpy(ctx, tail, history.tensor));
+        return padded;
+    }
+
     // Activations are [frequency, time, channel] in GGML axis order.
-    Tensor * conv(ggml_context * ctx, Tensor * x, const std::string & name,
+    Tensor * conv(CodecGraph & build, Tensor * x, const std::string & name,
                   Stride stride = unit, bool transpose = false) {
+        auto * ctx = build.ctx();
         auto * w = weight(name + ".weight");
         auto * bias = weight(name + ".bias");
         const int kf = w->ne[0], kt = w->ne[1];
@@ -212,6 +267,10 @@ struct SpectroStream::Impl {
             tl = std::max(kt - stride.time, 0);
             tr = kt - 1 - tl;
         }
+        if (build.histories && tl) {
+            x = prepend_history(build, x, tl, name);
+            tl = 0;
+        }
         // Frequency padding is often symmetric. Let im2col implement that
         // part and materialize only the remainder (including causal time).
         const int symmetric_freq = std::min(fl, fr);
@@ -236,78 +295,86 @@ struct SpectroStream::Impl {
         return to_spatial_first(ctx, ggml_reshape_3d(ctx, y, out, freq, time));
     }
 
-    Tensor * encoder_block(ggml_context * ctx, Tensor * x, int block) {
+    Tensor * encoder_block(CodecGraph & build, Tensor * x, int block) {
+        auto * ctx = build.ctx();
         const auto stride = strides[block];
         const auto name = "encoder.encoder_" + std::to_string(block);
-        auto * y = conv(ctx, ggml_elu(ctx, x), name + ".conv2d_3x3");
-        y = conv(ctx, ggml_elu(ctx, y), resample_name(name, stride, false), stride);
+        auto * y = conv(build, ggml_elu(ctx, x), name + ".conv2d_3x3");
+        y = conv(build, ggml_elu(ctx, y), resample_name(name, stride, false), stride);
         auto * skip = ggml_pool_2d(ctx, x, GGML_OP_POOL_AVG, stride.freq, stride.time,
                                    stride.freq, stride.time, 0, 0);
         if (skip->ne[2] != y->ne[2]) {
-            skip = conv(ctx, skip, name + ".skip.conv1x1");
+            skip = conv(build, skip, name + ".skip.conv1x1");
         }
         return ggml_add(ctx, y, skip);
     }
 
-    Tensor * decoder_block(ggml_context * ctx, Tensor * x, int block) {
+    Tensor * decoder_block(CodecGraph & build, Tensor * x, int block) {
+        auto * ctx = build.ctx();
         const auto stride = strides[strides.size() - 1 - block];
         const auto name = "decoder.decoder_" + std::to_string(block);
-        auto * y = conv(ctx, ggml_elu(ctx, x), resample_name(name, stride, true), stride, true);
+        auto * y = conv(build, ggml_elu(ctx, x), resample_name(name, stride, true), stride, true);
         auto * skip = x;
         if (skip->ne[2] != y->ne[2]) {
-            skip = conv(ctx, skip, name + ".skip.conv1x1");
+            skip = conv(build, skip, name + ".skip.conv1x1");
         }
         skip = ggml_interpolate(ctx, skip, y->ne[0], y->ne[1], skip->ne[2], 1, GGML_SCALE_MODE_NEAREST);
-        y = conv(ctx, ggml_elu(ctx, y), name + ".conv2d_3x3");
+        y = conv(build, ggml_elu(ctx, y), name + ".conv2d_3x3");
         return ggml_add(ctx, y, skip);
     }
 
-    Tensor * residual(ggml_context * ctx, Tensor * x, const std::string & first,
+    Tensor * residual(CodecGraph & build, Tensor * x, const std::string & first,
                       const std::string & second) {
-        auto * y = conv(ctx, ggml_elu(ctx, x), first);
-        return ggml_add(ctx, x, conv(ctx, ggml_elu(ctx, y), second));
+        auto * ctx = build.ctx();
+        auto * y = conv(build, ggml_elu(ctx, x), first);
+        return ggml_add(ctx, x, conv(build, ggml_elu(ctx, y), second));
     }
 
-    Tensor * encode_features(ggml_context * ctx, Tensor * x) {
+    Tensor * encode_features(CodecGraph & build, Tensor * x) {
+        auto * ctx = build.ctx();
         std::array<Tensor *, 2> sides{};
         for (int side = 0; side < 2; ++side) {
-            auto * y = conv(ctx, split_channels(ctx, x, side), "encoder.base_conv_first");
+            build.side = side;
+            auto * y = conv(build, split_channels(ctx, x, side), "encoder.base_conv_first");
             for (int i = 0; i < 6; ++i) {
-                y = encoder_block(ctx, y, i);
+                y = encoder_block(build, y, i);
             }
             sides[side] = y;
         }
-        x = encoder_block(ctx, ggml_concat(ctx, sides[0], sides[1], 2), 6);
-        x = residual(ctx, x, "encoder.bottleneck.conv2d_3x3", "encoder.bottleneck.conv2d_3x3_a");
+        build.side = 2;
+        x = encoder_block(build, ggml_concat(ctx, sides[0], sides[1], 2), 6);
+        x = residual(build, x, "encoder.bottleneck.conv2d_3x3", "encoder.bottleneck.conv2d_3x3_a");
         const int64_t time = x->ne[1];
         // Flatten in frequency-major order with contiguous channels.
         const int64_t width = x->ne[0] * x->ne[2];
         x = ggml_reshape_2d(ctx, to_channels_first(ctx, x), width, time);
         x = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, x)), 1, time, width);
-        auto * y = conv(ctx, x, "encoder.output_convs.conv1x1_last");
-        x = conv(ctx, ggml_elu(ctx, x), "encoder.output_convs.skip.conv1x1_b1");
-        x = conv(ctx, ggml_elu(ctx, x), "encoder.output_convs.skip.conv1x1_b2");
+        auto * y = conv(build, x, "encoder.output_convs.conv1x1_last");
+        x = conv(build, ggml_elu(ctx, x), "encoder.output_convs.skip.conv1x1_b1");
+        x = conv(build, ggml_elu(ctx, x), "encoder.output_convs.skip.conv1x1_b2");
         return ggml_reshape_2d(ctx, to_channels_first(ctx, ggml_add(ctx, x, y)), latent_width, time);
     }
 
-    Tensor * decode_features(ggml_context * ctx, Tensor * embeddings) {
+    Tensor * decode_features(CodecGraph & build, Tensor * embeddings) {
+        auto * ctx = build.ctx();
         const int64_t time = embeddings->ne[1];
         auto * x = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, embeddings)),
                                   1, time, latent_width);
-        auto * y = conv(ctx, x, "decoder.input_layer.conv1x1_first");
-        x = conv(ctx, x, "decoder.input_layer.skip.conv1x1_b1");
-        x = conv(ctx, ggml_elu(ctx, x), "decoder.input_layer.skip.conv1x1_b2");
+        auto * y = conv(build, x, "decoder.input_layer.conv1x1_first");
+        x = conv(build, x, "decoder.input_layer.skip.conv1x1_b1");
+        x = conv(build, ggml_elu(ctx, x), "decoder.input_layer.skip.conv1x1_b2");
         x = ggml_reshape_3d(ctx, to_channels_first(ctx, ggml_add(ctx, x, y)), 512, 5, time);
         x = to_spatial_first(ctx, x);
-        x = residual(ctx, x, "decoder.input_residual.conv2d_3x3_a", "decoder.input_residual.conv2d_3x3");
-        x = decoder_block(ctx, x, 0);
+        x = residual(build, x, "decoder.input_residual.conv2d_3x3_a", "decoder.input_residual.conv2d_3x3");
+        x = decoder_block(build, x, 0);
         std::array<Tensor *, 2> sides{};
         for (int side = 0; side < 2; ++side) {
+            build.side = side;
             auto * z = split_channels(ctx, x, side);
             for (int i = 1; i < 7; ++i) {
-                z = decoder_block(ctx, z, i);
+                z = decoder_block(build, z, i);
             }
-            sides[side] = conv(ctx, ggml_elu(ctx, z), "decoder.output_layer.base_conv_last");
+            sides[side] = conv(build, ggml_elu(ctx, z), "decoder.output_layer.base_conv_last");
         }
         return ggml_concat(ctx, sides[0], sides[1], 2);
     }
@@ -367,7 +434,8 @@ struct SpectroStream::Impl {
             auto * ctx = g.ctx.get();
             auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bins, hops, 4);
             ggml_set_input(input);
-            auto * output = quantize(ctx, encode_features(ctx, input), levels);
+            CodecGraph build{g};
+            auto * output = quantize(ctx, encode_features(build, input), levels);
             ggml_set_output(output);
             g.append(output);
             g.allocate(allocator.get());
@@ -403,7 +471,8 @@ struct SpectroStream::Impl {
             Graph g(arena);
             auto * ctx = g.ctx.get();
             auto * input = g.input(rows.size());
-            auto * output = decode_features(ctx, dequantize(ctx, input, block, levels));
+            CodecGraph build{g};
+            auto * output = decode_features(build, dequantize(ctx, input, block, levels));
             ggml_set_output(output);
             g.append(output);
             g.allocate(allocator.get());
@@ -420,6 +489,59 @@ struct SpectroStream::Impl {
         }
         return audio;
     }
+
+    bool encode_frame(const PCMFrame & input, InputCodes & codes) {
+        if (!encoder_primed) {
+            pending_pcm = input;
+            encoder_primed = true;
+            return false;
+        }
+        std::vector<float> samples(pending_pcm.begin(), pending_pcm.end());
+        samples.insert(samples.end(), input.begin(), input.begin() + hop * 2);
+        pending_pcm = input;
+        auto features = stft.analyze(samples, 0, frame_hops);
+        Graph g(arena);
+        auto * ctx = g.ctx.get();
+        auto * src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bins, frame_hops, 4);
+        ggml_set_input(src);
+        CodecGraph build{g, &encoder_history};
+        auto * output = quantize(ctx, encode_features(build, src), codes.size());
+        ggml_set_output(output);
+        g.append(output);
+        g.allocate(allocator.get());
+        ggml_backend_tensor_set(src, features.data(), 0, features.size() * sizeof(float));
+        g.compute(backend.get());
+        ggml_backend_tensor_get(output, codes.data(), 0, sizeof(codes));
+        return true;
+    }
+
+    bool decode_frame(const OutputCodes & codes, PCMFrame & pcm) {
+        if (!std::all_of(codes.begin(), codes.end(), [](int32_t code) {
+                return code >= 0 && code < codec_book_size;
+            })) {
+            throw std::runtime_error("invalid SpectroStream output code");
+        }
+        Graph g(arena);
+        auto * ctx = g.ctx.get();
+        auto * input = g.input(codes.size());
+        CodecGraph build{g, &decoder_history};
+        auto * output = decode_features(build, dequantize(ctx, input, 1, codes.size()));
+        ggml_set_output(output);
+        g.append(output);
+        g.allocate(allocator.get());
+        ggml_backend_tensor_set(input, codes.data(), 0, sizeof(codes));
+        g.compute(backend.get());
+        if (!decoder_primed) {
+            decoder_primed = true;
+            return false;
+        }
+        std::vector<float> features(frame_hops * bins * 4);
+        ggml_backend_tensor_get(output, features.data(), 0, features.size() * sizeof(float));
+        const auto samples = stft.synthesize(features, frame_hops, 0, &synthesis_tail);
+        std::copy(samples.begin(), samples.end(), pcm.begin());
+        return true;
+    }
+
 };
 
 SpectroStream::SpectroStream(const std::string & path, const std::string & backend, int threads)
@@ -430,6 +552,13 @@ std::vector<int32_t> SpectroStream::encode(const std::vector<float> & audio, int
 }
 std::vector<float> SpectroStream::decode(const std::vector<int32_t> & codes, int levels) {
     return impl_->decode(codes, levels);
+}
+
+bool SpectroStream::encode_frame(const PCMFrame & input, InputCodes & codes) {
+    return impl_->encode_frame(input, codes);
+}
+bool SpectroStream::decode_frame(const OutputCodes & codes, PCMFrame & output) {
+    return impl_->decode_frame(codes, output);
 }
 
 }  // namespace mrt

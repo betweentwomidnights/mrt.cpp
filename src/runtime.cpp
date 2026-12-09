@@ -9,7 +9,7 @@ namespace mrt {
 
 Backend open_backend(const std::string & name, int threads) {
     ggml_backend_load_all();
-    const char * device_name = name == "cpu" ? "CPU" : "CUDA0";
+    const char * device_name = name == "cpu" ? "CPU" : name == "vulkan" ? "Vulkan0" : "CUDA0";
     Backend backend(ggml_backend_init_by_name(device_name, nullptr), ggml_backend_free);
     if (!backend) {
         throw std::runtime_error("GGML backend unavailable: " + name);
@@ -69,7 +69,7 @@ void Graph::compute(ggml_backend_t backend) {
 }
 
 Weights::Weights(ggml_backend_t backend, const std::string & path,
-                 const std::string & architecture, int count) {
+                 const std::string & architecture, int count, bool reduced_precision) {
     ggml_context * tensor_context = nullptr;
     Handle<gguf_context, gguf_free> file(
         gguf_init_from_file(path.c_str(), {true, &tensor_context}), gguf_free);
@@ -99,10 +99,13 @@ Weights::Weights(ggml_backend_t backend, const std::string & path,
     for (int64_t i = 0; i < gguf_get_n_tensors(file.get()); ++i) {
         auto offset = gguf_get_tensor_offset(file.get(), i);
         auto size = gguf_get_tensor_size(file.get(), i);
-        if (gguf_get_tensor_type(file.get(), i) != GGML_TYPE_F32
+        const auto type = gguf_get_tensor_type(file.get(), i);
+        const bool supported = type == GGML_TYPE_F32 ||
+            (reduced_precision && (type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0));
+        if (!supported
             || data_offset > length || offset > length - data_offset
             || size > length - data_offset - offset) {
-            throw std::runtime_error("invalid or truncated F32 GGUF tensor data");
+            throw std::runtime_error("unsupported or truncated GGUF tensor data");
         }
     }
 
@@ -130,6 +133,10 @@ Weights::Weights(ggml_backend_t backend, const std::string & path,
 
 Tensor * Weights::find(const std::string & name) const {
     return ggml_get_tensor(context_.get(), name.c_str());
+}
+
+size_t Weights::size() const {
+    return ggml_backend_buffer_get_size(buffer_.get());
 }
 
 }  // namespace mrt

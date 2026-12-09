@@ -1,16 +1,24 @@
 #include "model.h"
 
 #include "runtime.h"
+#include "profile.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 #include <vector>
 
 namespace mrt {
 namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double milliseconds(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
 
 constexpr int frame_width = 3072;
 constexpr int depth_width = 1024;
@@ -68,6 +76,7 @@ struct Model::Impl {
     std::array<Cache, frame_layers> cross_cache{};
     std::array<Cache, depth_layers> depth_cache{};
     Tensor * temporal_hidden;
+    Tensor * encoder_hidden;
     int32_t frame = 0;
     int level = output_levels;
     Tokens last{};
@@ -76,9 +85,9 @@ struct Model::Impl {
 
     Impl(const std::string & path, const std::string & device, int threads)
         : backend(open_backend(device, threads)),
-          weights(backend.get(), path, "mrt3", 413),
+          weights(backend.get(), path, "mrt3", 413, true),
           allocator(graph_allocator(backend.get())) {
-        constexpr int tensors = (frame_layers * 3 + depth_layers) * 2 + 1;
+        constexpr int tensors = (frame_layers * 3 + depth_layers) * 2 + 2;
         state.reset(ggml_init({tensors * ggml_tensor_overhead(), nullptr, true}));
         auto allocate_cache = [&](auto & caches, int width, int window) {
             for (auto & cache : caches) {
@@ -91,16 +100,18 @@ struct Model::Impl {
         allocate_cache(cross_cache, frame_width, frame_window);
         allocate_cache(depth_cache, depth_width, output_levels);
         temporal_hidden = ggml_new_tensor_1d(state.get(), GGML_TYPE_F32, frame_width);
+        encoder_hidden = ggml_new_tensor_1d(state.get(), GGML_TYPE_F32, frame_width);
         state_buffer.reset(ggml_backend_alloc_ctx_tensors(state.get(), backend.get()));
         if (!state_buffer) {
             throw std::runtime_error("could not allocate the KV caches");
         }
     }
 
-    Tensor * weight(const std::string & name, int width, int rows = 1) {
+    Tensor * weight(const std::string & name, int width, int rows = 1, bool reduced_precision = false) {
         auto * tensor = weights.find(name);
         if (!tensor || tensor->ne[0] != width || tensor->ne[1] != rows ||
-            tensor->ne[2] != 1 || tensor->ne[3] != 1) {
+            tensor->ne[2] != 1 || tensor->ne[3] != 1 ||
+            (!reduced_precision && tensor->type != GGML_TYPE_F32)) {
             throw std::runtime_error("missing or incompatible tensor: " + name);
         }
         return tensor;
@@ -108,7 +119,7 @@ struct Model::Impl {
 
     Tensor * affine(ggml_context * ctx, Tensor * x, const std::string & name,
                     int out_width, bool bias = false) {
-        auto * y = ggml_mul_mat(ctx, weight(name + ".weight", x->ne[0], out_width), x);
+        auto * y = ggml_mul_mat(ctx, weight(name + ".weight", x->ne[0], out_width, true), x);
         return bias ? ggml_add(ctx, y, weight(name + ".bias", out_width)) : y;
     }
 
@@ -187,19 +198,8 @@ struct Model::Impl {
         return ggml_add(ctx, x, rms(ctx, y, name + ".post_norm"));
     }
 
-    void begin_frame(const Conditioning & condition) {
-        if (level != output_levels || frame == std::numeric_limits<int32_t>::max()) {
-            throw std::logic_error("could not advance MRT3 frame");
-        }
-        Graph g(arena);
+    Tensor * encode_conditioning(Graph & g, Tensor * position, Tensor * style_ids, Tensor * input_ids) {
         auto * ctx = g.ctx.get();
-        auto * position = g.input(1);
-        auto * style_ids = g.input(style_levels);
-        auto * input_ids = g.input(audio_levels + 4);
-        auto * previous = g.input(output_levels);
-        const int history = std::min(frame + 1, frame_window);
-        auto * distance_weights = g.input(history, GGML_TYPE_F32);
-
         auto * style = ggml_get_rows(ctx, weight("style_embd.weight", 768, 12372), style_ids);
         style = affine(ctx, sum_embeddings(ctx, style), "style_proj", frame_width);
         auto * input = ggml_get_rows(ctx, weight("input_embd.weight", frame_width, 8448), input_ids);
@@ -210,8 +210,12 @@ struct Model::Impl {
             encoded = attention(g, encoded, nullptr, position, encoder_cache[i], frame, name + ".self", true);
             encoded = feed_forward(ctx, encoded, 8192, name + ".ffn");
         }
-        encoded = layer_norm(ctx, encoded, "encoder.norm");
+        return layer_norm(ctx, encoded, "encoder.norm");
+    }
 
+    void decode_temporal(Graph & g, Tensor * encoded, Tensor * position, Tensor * previous,
+                         Tensor * distance_weights) {
+        auto * ctx = g.ctx.get();
         auto * embedded = ggml_get_rows(ctx, weight("output_embd.weight", frame_width, output_vocab), previous);
         auto * temporal = ggml_scale(ctx, sum_embeddings(ctx, embedded), std::sqrt(frame_width) / output_levels);
         for (int i = 0; i < frame_layers; ++i) {
@@ -222,12 +226,54 @@ struct Model::Impl {
             temporal = feed_forward(ctx, temporal, 8192, name + ".ffn");
         }
         g.append(ggml_cpy(ctx, temporal, temporal_hidden));
-        g.allocate(allocator.get());
+    }
+
+    void set_conditioning(Tensor * style_ids, Tensor * input_ids, const Conditioning & condition) {
         const auto style_indices = style_rows(condition);
         const auto input_indices = input_rows(condition);
-        ggml_backend_tensor_set(position, &frame, 0, sizeof(frame));
         ggml_backend_tensor_set(style_ids, style_indices.data(), 0, sizeof(style_indices));
         ggml_backend_tensor_set(input_ids, input_indices.data(), 0, sizeof(input_indices));
+    }
+
+    void begin_frame(const Conditioning & condition, FrameTiming * timing, bool split) {
+        if (level != output_levels || frame == std::numeric_limits<int32_t>::max()) {
+            throw std::logic_error("could not advance MRT3 frame");
+        }
+        auto start = Clock::now();
+        if (split) {
+            ProfileRange profile("mrt.encoder");
+            Graph encoder_graph(arena);
+            auto * position = encoder_graph.input(1);
+            auto * style_ids = encoder_graph.input(style_levels);
+            auto * input_ids = encoder_graph.input(audio_levels + 4);
+            auto * encoded = encode_conditioning(encoder_graph, position, style_ids, input_ids);
+            encoder_graph.append(ggml_cpy(encoder_graph.ctx.get(), encoded, encoder_hidden));
+            encoder_graph.allocate(allocator.get());
+            ggml_backend_tensor_set(position, &frame, 0, sizeof(frame));
+            set_conditioning(style_ids, input_ids, condition);
+            encoder_graph.compute(backend.get());
+            if (timing) timing->encoder_ms = milliseconds(start);
+            start = Clock::now();
+        }
+
+        ProfileRange profile(split ? "mrt.temporal" : "mrt.encoder_temporal");
+        Graph g(arena);
+        auto * position = g.input(1);
+        auto * previous = g.input(output_levels);
+        const int history = std::min(frame + 1, frame_window);
+        auto * distance_weights = g.input(history, GGML_TYPE_F32);
+        Tensor * style_ids = nullptr;
+        Tensor * input_ids = nullptr;
+        auto * encoded = encoder_hidden;
+        if (!split) {
+            style_ids = g.input(style_levels);
+            input_ids = g.input(audio_levels + 4);
+            encoded = encode_conditioning(g, position, style_ids, input_ids);
+        }
+        decode_temporal(g, encoded, position, previous, distance_weights);
+        g.allocate(allocator.get());
+        ggml_backend_tensor_set(position, &frame, 0, sizeof(frame));
+        if (!split) set_conditioning(style_ids, input_ids, condition);
         ggml_backend_tensor_set(previous, last.data(), 0, sizeof(last));
         std::array<float, frame_window> keep{};
         for (int slot = 0; slot < history; ++slot) {
@@ -237,10 +283,15 @@ struct Model::Impl {
         }
         ggml_backend_tensor_set(distance_weights, keep.data(), 0, history * sizeof(float));
         g.compute(backend.get());
+        if (timing) {
+            (split ? timing->temporal_ms : timing->encoder_temporal_ms) = milliseconds(start);
+        }
         level = 0;
     }
 
-    Logits depth_logits() {
+    Logits depth_logits(FrameTiming * timing) {
+        const auto start = Clock::now();
+        ProfileRange profile("mrt.depth");
         if (level == output_levels || logits_ready) {
             throw std::logic_error("depth_logits requires a frame and an unused level");
         }
@@ -261,7 +312,7 @@ struct Model::Impl {
             x = feed_forward(ctx, x, 4096, name + ".ffn");
         }
         x = layer_norm(ctx, x, "depth.norm");
-        auto * matrix = weight("depth.logits.weight", depth_width, output_vocab);
+        auto * matrix = weight("depth.logits.weight", depth_width, output_vocab, true);
         auto * bias = weight("depth.logits.bias", output_vocab);
         const size_t first_row = reserved + level * codebook_size;
         matrix = ggml_view_2d(ctx, matrix, depth_width, codebook_size, matrix->nb[1], first_row * matrix->nb[1]);
@@ -277,8 +328,14 @@ struct Model::Impl {
         }
         g.compute(backend.get());
 
+        const auto readback_start = Clock::now();
+        if (timing) timing->depth_ms += milliseconds(start);
         Logits result{};
-        ggml_backend_tensor_get(logits, result.data(), 0, sizeof(result));
+        {
+            ProfileRange readback("mrt.logits_readback");
+            ggml_backend_tensor_get(logits, result.data(), 0, sizeof(result));
+        }
+        if (timing) timing->readback_ms += milliseconds(readback_start);
         for (auto & logit : result) {
             logit = 30.0f * std::tanh(logit / 30.0f);
         }
@@ -302,8 +359,14 @@ struct Model::Impl {
 Model::Model(const std::string & path, const std::string & backend, int threads)
     : impl_(std::make_unique<Impl>(path, backend, threads)) {}
 Model::~Model() = default;
-void Model::begin_frame(const Conditioning & condition) { impl_->begin_frame(condition); }
-Logits Model::depth_logits() { return impl_->depth_logits(); }
+void Model::begin_frame(const Conditioning & condition, FrameTiming * timing, bool split) {
+    impl_->begin_frame(condition, timing, split);
+}
+Logits Model::depth_logits(FrameTiming * timing) { return impl_->depth_logits(timing); }
+ModelMemory Model::memory() const {
+    return {impl_->weights.size(), ggml_backend_buffer_get_size(impl_->state_buffer.get()),
+            ggml_gallocr_get_buffer_size(impl_->allocator.get(), 0)};
+}
 void Model::accept_token(int32_t token) { impl_->accept_token(token); }
 
 }  // namespace mrt

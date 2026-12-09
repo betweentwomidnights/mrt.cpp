@@ -17,6 +17,8 @@ PATH=/usr/local/cuda/bin:$PATH cmake -S . -B build-cuda \
 cmake --build build-cuda -j 4
 ```
 
+For Vulkan, install Vulkan development headers, `glslc`, and the SPIR-V Headers CMake package, then configure with `-DMRT_VULKAN=ON`. Select `--backend vulkan` at runtime. See [the benchmark and profiling commands](docs/BENCHMARKS.md).
+
 ## Convert the checkpoint
 
 ```sh
@@ -30,6 +32,8 @@ echo '7cf961f6b16a21e51ed10832051a9a7f7147e0d869d54d16d040edb411ab1b96  models/m
 python tools/convert-mrt3.py models/mrt3_base.safetensors models/magenta-realtime-3-base-F32.gguf
 python tools/convert-spectrostream.py models/mrt3_base.safetensors models/spectrostream-mrt3-F32.gguf
 ```
+
+Add `--outtype f16` or `--outtype q8_0` to the transformer converter for smaller projection weights. SpectroStream uses the FP32 codec GGUF in each case.
 
 The official model terms and weights are available from [Google DeepMind's model card](https://github.com/magenta/magenta-realtime/blob/v3.0.0/MODEL-MRT3.md).
 
@@ -112,6 +116,8 @@ build-cuda/bin/mrt-codec decode models/spectrostream-mrt3-F32.gguf codes.txt rec
 ```
 
 Both modes support 1 through 64 RVQ levels. Encode defaults to 8 levels for MRT3 conditioning. Decode defaults to 12 levels for MRT3 output. The last encode frame is zero-padded. The decoder repeats the final code frame for lookahead and produces 1,920 samples per input frame. Use `--float` to inspect decoder PCM before integer conversion.
+
+Pass `--stream` to `mrt-generate` in place of `--wav` to process the codec one frame at a time. Use `--pace` for a playback deadline test. The `mrt-codec --stream` flag uses the same codec state with eight encode levels or twelve decode levels.
 
 The WAV and codec commands disable TF32 on CUDA unless `GGML_CUDA_TF32` is already set. TF32 can change the nearest RVQ code. Codec graphs process at most 64 new frames at a time, with past overlap and decoder lookahead. Forward and inverse FFTs use the Signalsmith library vendored by sa3.cpp. The STFT and WAV I/O run on the CPU, and GGML handles the codec convolutions and RVQ.
 

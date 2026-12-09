@@ -36,8 +36,9 @@ struct Graph {
 class Weights {
 public:
     Weights(ggml_backend_t backend, const std::string & path, const std::string & architecture,
-            int count);
+            int count, bool reduced_precision = false);
     Tensor * find(const std::string & name) const;
+    size_t size() const;
 
 private:
     Context context_{nullptr, ggml_free};
