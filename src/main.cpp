@@ -1,5 +1,8 @@
 #include "cli.h"
 #include "model.h"
+#ifdef MRT_HAS_MUSICCOCA
+#include "musiccoca.h"
+#endif
 #include "spectrostream.h"
 #include "wav.h"
 
@@ -10,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -36,6 +40,12 @@ void usage(std::ostream & out) {
         << "  --logits FILE        Token mode: record post-softcap FP32 logits\n"
         << "  --role NAME          WAV mode: target role (e.g. bass, drums, other)\n"
         << "  --style-tokens FILE  WAV mode: one row of 12 raw MusicCoCa codes\n"
+#ifdef MRT_HAS_MUSICCOCA
+        << "  --musiccoca DIR      MusicCoCa resource directory for native prompts\n"
+        << "  --prompt TEXT        WAV mode text prompt\n"
+        << "  --style-audio WAV    WAV mode audio style reference\n"
+        << "  --no-style-mapper    Keep the raw text embedding for style quantization\n"
+#endif
         << "  --raw-timing         WAV mode: retain the model's 320 ms advance\n";
 }
 
@@ -44,12 +54,16 @@ struct Options {
     std::string forced_path;
     std::string logits_path;
     std::string style_path;
+    std::optional<std::string> prompt;
+    std::string style_audio;
+    std::string musiccoca;
     float temperature = 1.0f;
     int top_k = 30;
     int threads = 8;
     uint32_t seed = 0;
     int role = -1;
     bool raw_timing = false;
+    bool style_mapper = true;
 };
 
 Options options(int argc, char ** argv, int first, bool wav) {
@@ -58,6 +72,10 @@ Options options(int argc, char ** argv, int first, bool wav) {
         const std::string flag = argv[i];
         if (wav && flag == "--raw-timing") {
             result.raw_timing = true;
+            continue;
+        }
+        if (wav && flag == "--no-style-mapper") {
+            result.style_mapper = false;
             continue;
         }
         if (++i == argc) {
@@ -72,6 +90,9 @@ Options options(int argc, char ** argv, int first, bool wav) {
         else if (!wav && flag == "--force-tokens") result.forced_path = value;
         else if (!wav && flag == "--logits") result.logits_path = value;
         else if (wav && flag == "--style-tokens") result.style_path = value;
+        else if (wav && flag == "--prompt") result.prompt = value;
+        else if (wav && flag == "--style-audio") result.style_audio = value;
+        else if (wav && flag == "--musiccoca") result.musiccoca = value;
         else if (wav && flag == "--role") {
             const auto role = std::find(roles.begin(), roles.end(), value);
             if (role == roles.end()) {
@@ -88,6 +109,23 @@ Options options(int argc, char ** argv, int first, bool wav) {
     if (result.threads < 1 || !std::isfinite(result.temperature) || result.temperature < 0
         || result.top_k < 1 || result.top_k > mrt::codebook_size) {
         throw std::runtime_error("invalid threads, temperature or top-k");
+    }
+    const int style_inputs = int(result.prompt.has_value()) + int(!result.style_audio.empty())
+                           + int(!result.style_path.empty());
+    if (style_inputs > 1) {
+        throw std::runtime_error("choose one of --prompt, --style-audio or --style-tokens");
+    }
+    if (result.prompt.has_value() || !result.style_audio.empty()) {
+#ifndef MRT_HAS_MUSICCOCA
+        throw std::runtime_error("native prompts require a build with MRT_MUSICCOCA=ON");
+#else
+        if (result.musiccoca.empty()) {
+            throw std::runtime_error("native prompts require --musiccoca DIR");
+        }
+#endif
+    }
+    if (!result.style_mapper && !result.prompt.has_value()) {
+        throw std::runtime_error("--no-style-mapper requires --prompt");
     }
     return result;
 }
@@ -225,6 +263,16 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
     const auto audio = mrt::read_wav_48k(input_path);
     std::array<int32_t, mrt::style_levels> style{};
     style.fill(-1);
+#ifdef MRT_HAS_MUSICCOCA
+    if (args.prompt.has_value() || !args.style_audio.empty()) {
+        const auto start = Clock::now();
+        mrt::MusicCoCa style_model(args.musiccoca);
+        style = args.prompt.has_value()
+            ? style_model.from_text(*args.prompt, args.seed, args.style_mapper)
+            : style_model.from_audio(args.style_audio);
+        std::cerr << "MusicCoCa load and inference: " << seconds_since(start) << " s\n";
+    }
+#endif
     if (!args.style_path.empty()) {
         std::ifstream input(args.style_path);
         std::string line, extra;

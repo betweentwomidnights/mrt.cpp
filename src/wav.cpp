@@ -56,9 +56,9 @@ double bessel_i0(double x) {
     return sum;
 }
 
-std::vector<float> resample(const std::vector<float> & stereo, int rate) {
-    const int gcd = std::gcd(rate, codec_sample_rate);
-    const int up = codec_sample_rate / gcd, down = rate / gcd;
+std::vector<float> resample(const std::vector<float> & stereo, int rate, int target_rate) {
+    const int gcd = std::gcd(rate, target_rate);
+    const int up = target_rate / gcd, down = rate / gcd;
     const int scale = std::max(up, down), half = 10 * scale;
     constexpr double pi = 3.14159265358979323846;
     const double beta_norm = bessel_i0(5.0);
@@ -98,7 +98,10 @@ std::vector<float> resample(const std::vector<float> & stereo, int rate) {
 
 }  // namespace
 
-std::vector<float> read_wav_48k(const std::filesystem::path & path) {
+std::vector<float> read_wav_stereo(const std::filesystem::path & path, int sample_rate) {
+    if (sample_rate < 1000 || sample_rate > 384000) {
+        throw std::runtime_error("invalid output sample rate");
+    }
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto size = file.tellg();
     if (size < 12 || uint64_t(size) > uint64_t(std::numeric_limits<uint32_t>::max()) + 8) {
@@ -159,8 +162,8 @@ std::vector<float> read_wav_48k(const std::filesystem::path & path) {
     if (!std::all_of(stereo.begin(), stereo.end(), [](float x) { return std::isfinite(x); })) {
         throw std::runtime_error("non-finite PCM in WAV: " + path.string());
     }
-    if (rate != codec_sample_rate) {
-        stereo = resample(stereo, rate);
+    if (rate != static_cast<uint32_t>(sample_rate)) {
+        stereo = resample(stereo, rate, sample_rate);
         if (!std::all_of(stereo.begin(), stereo.end(), [](float x) { return std::isfinite(x); })) {
             throw std::runtime_error("non-finite PCM after resampling: " + path.string());
         }
@@ -169,6 +172,10 @@ std::vector<float> read_wav_48k(const std::filesystem::path & path) {
         value = std::clamp(value, -1.0f, 1.0f);
     }
     return stereo;
+}
+
+std::vector<float> read_wav_48k(const std::filesystem::path & path) {
+    return read_wav_stereo(path, codec_sample_rate);
 }
 
 void write_wav_48k(const std::filesystem::path & path, const std::vector<float> & stereo,

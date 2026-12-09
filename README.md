@@ -1,6 +1,6 @@
 # mrt.cpp
 
-Offline Magenta RealTime 3 inference in C++ and GGML. The FP32 transformer runs on CPU and CUDA and implements the conditioning encoder, temporal decoder with streaming cross-attention, and autoregressive depth decoder. The native SpectroStream encoder and decoder run on the same backends. The executable accepts WAV files or conditioning tokens. The optional Python wrapper obtains text style tokens through MusicCoCa/LiteRT.
+Offline Magenta RealTime 3 inference in C++ and GGML. The FP32 transformer runs on CPU and CUDA and implements the conditioning encoder, temporal decoder with streaming cross-attention, and autoregressive depth decoder. The native SpectroStream encoder and decoder run on the same backends. The executable accepts WAV files or conditioning tokens. The optional native MusicCoCa module supplies text and audio style prompts through the released LiteRT assets.
 
 The first target is the NVIDIA DGX Spark (GB10, compute capability 12.1). GGML is pinned to the revision used by the sibling sa3.cpp checkout on the Spark. The port follows the [MRT3 v3.0.0 release](https://github.com/magenta/magenta-realtime/tree/v3.0.0), including its inference-time temporal attention weights.
 
@@ -65,18 +65,42 @@ build-cuda/bin/mrt-generate --wav models/magenta-realtime-3-base-F32.gguf \
 
 The WAV path accepts mono or stereo PCM or IEEE float RIFF files, resamples to 48 kHz, and writes a 16-bit stereo accompaniment stem. It preserves the resampled input length and starts the output 320 ms later to align the model's predictions with the source timeline. Use `--raw-timing` to retain the advance. Pass `--style-tokens FILE` with one row of 12 MusicCoCa codes to use a precomputed style. The omitted role and style are masked.
 
-For text prompting, use the upstream Python MusicCoCa with the native WAV executable. The wrapper can use the Spark's existing MRT2 MusicCoCa assets.
+## Native MusicCoCa prompts
+
+Enable `MRT_MUSICCOCA` to build with LiteRT, SentencePiece, and ICU. LiteRT runs the released MusicCoCa TFLite assets on CPU. The GGML backend selection controls the transformer and SpectroStream. Builds with MusicCoCa disabled still accept precomputed `--style-tokens`.
+
+On Linux, install the SentencePiece and ICU development packages. Use a LiteRT 2.4.1 SDK and shared library, or use the matching source headers with the shared library from its wheel as on the Spark.
 
 ```sh
-git clone --depth 1 --branch v3.0.0 https://github.com/magenta/magenta-realtime.git .work/reference
-pip install ai-edge-litert sentencepiece soundfile scipy librosa resampy
+sudo apt install libsentencepiece-dev libicu-dev
+pip install ai-edge-litert==2.4.1
+git clone --depth 1 --filter=blob:none --sparse --branch v2.4.1 \
+  https://github.com/google-ai-edge/LiteRT.git .work/litert-sdk
+git -C .work/litert-sdk sparse-checkout set litert/c litert/build_common
 
-PYTHONPATH=.work/reference python tools/render-wav.py input.wav accompaniment.wav \
-  --bin build-cuda/bin/mrt-generate --backend cuda \
-  --codec models/spectrostream-mrt3-F32.gguf --gguf models/magenta-realtime-3-base-F32.gguf \
-  --prompt "acoustic drum kit" --role drums \
-  --musiccoca "$HOME/magenta-rt2-data/magenta-rt-v2/resources/musiccoca" --seed 42
+litert="$(python -c 'import ai_edge_litert; from pathlib import Path; print(Path(ai_edge_litert.__file__).with_name("libLiteRt.so"))')"
+PATH=/usr/local/cuda/bin:$PATH cmake -S . -B build-cuda \
+  -DCMAKE_BUILD_TYPE=Release -DMRT_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121 \
+  -DGGML_CUDA_GRAPHS=OFF -DMRT_MUSICCOCA=ON \
+  -DMRT_LITERT_INCLUDE_DIR="$PWD/.work/litert-sdk" -DMRT_LITERT_LIBRARY="$litert"
+cmake --build build-cuda -j 4
 ```
+
+The Spark's existing MRT2 MusicCoCa resource directory also supplies the MRT3 assets.
+
+```sh
+musiccoca="$HOME/magenta-rt2-data/magenta-rt-v2/resources/musiccoca"
+
+build-cuda/bin/mrt-generate --wav models/magenta-realtime-3-base-F32.gguf \
+  models/spectrostream-mrt3-F32.gguf input.wav accompaniment.wav \
+  --backend cuda --role drums --musiccoca "$musiccoca" \
+  --prompt "acoustic drum kit" --seed 42
+
+build-cuda/bin/mrt-musiccoca "$musiccoca" --text "acoustic drum kit" --seed 42
+build-cuda/bin/mrt-musiccoca "$musiccoca" --audio style.wav
+```
+
+Pass `--style-audio style.wav` in place of `--prompt` to use a separate audio recording as the style reference. MusicCoCa averages the stereo channels, resamples to 16 kHz, and pools embeddings from 10-second clips. The text mapper is enabled by default and shares the generation seed. Use `--no-style-mapper` with `mrt-generate` or `--no-mapper` with `mrt-musiccoca` to omit it. The executables use the native runtime libraries directly. Python handles checkpoint conversion and reference checks.
 
 ## Run SpectroStream separately
 
@@ -133,3 +157,15 @@ python tools/check-codec-parity.py "$fixture" "$fixture/cuda-encoded.txt" "$fixt
 ```
 
 The four-second Spark fixture matched 800 of 800 encoder codes on each backend. The maximum absolute decoder error on this fixture was 0.0000242 on CPU and 0.0000373 on CUDA.
+
+
+### MusicCoCa
+
+The native and Python paths can be compared using the same released TFLite assets. Start with 16 kHz PCM for exact audio-prompt comparisons so both paths see identical input samples before clipping and pooling.
+
+```sh
+git clone --depth 1 --branch v3.0.0 https://github.com/magenta/magenta-realtime.git .work/reference
+pip install sentencepiece soundfile scipy librosa resampy
+PYTHONPATH=.work/reference python tools/check-musiccoca.py build-cuda/bin/mrt-musiccoca "$musiccoca" \
+  --audio reference-16k.wav
+```

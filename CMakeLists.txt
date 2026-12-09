@@ -3,6 +3,7 @@ project(mrt_cpp VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 option(MRT_CUDA "Build the GGML CUDA backend" OFF)
+option(MRT_MUSICCOCA "Build native MusicCoCa prompts with LiteRT and SentencePiece" OFF)
 if(MRT_CUDA)
     set(GGML_CUDA ON CACHE BOOL "Build the GGML CUDA backend" FORCE)
 endif()
@@ -24,3 +25,30 @@ target_link_libraries(mrt-generate PRIVATE mrt)
 
 add_executable(mrt-codec src/codec-main.cpp)
 target_link_libraries(mrt-codec PRIVATE mrt)
+
+if(MRT_MUSICCOCA)
+    find_path(MRT_LITERT_INCLUDE_DIR NAMES litert/c/litert_compiled_model.h REQUIRED)
+    find_library(MRT_LITERT_LIBRARY NAMES LiteRt REQUIRED)
+    find_path(MRT_SENTENCEPIECE_INCLUDE_DIR NAMES sentencepiece_processor.h REQUIRED)
+    find_library(MRT_SENTENCEPIECE_LIBRARY NAMES sentencepiece REQUIRED)
+    find_package(ICU REQUIRED COMPONENTS uc)
+
+    # Source checkouts carry a template where the SDK installs a configured header.
+    set(litert_generated "${CMAKE_CURRENT_BINARY_DIR}/litert-headers")
+    if(NOT EXISTS "${MRT_LITERT_INCLUDE_DIR}/litert/build_common/build_config.h")
+        configure_file("${MRT_LITERT_INCLUDE_DIR}/litert/build_common/build_config.h.in"
+            "${litert_generated}/litert/build_common/build_config.h")
+    endif()
+
+    add_library(mrt-musiccoca-lib STATIC src/musiccoca.cpp)
+    target_compile_features(mrt-musiccoca-lib PUBLIC cxx_std_17)
+    target_include_directories(mrt-musiccoca-lib SYSTEM PRIVATE
+        "${MRT_LITERT_INCLUDE_DIR}" "${litert_generated}" "${MRT_SENTENCEPIECE_INCLUDE_DIR}")
+    target_link_libraries(mrt-musiccoca-lib PRIVATE mrt
+        "${MRT_LITERT_LIBRARY}" "${MRT_SENTENCEPIECE_LIBRARY}" ICU::uc)
+
+    add_executable(mrt-musiccoca src/musiccoca-main.cpp)
+    target_link_libraries(mrt-musiccoca PRIVATE mrt-musiccoca-lib)
+    target_link_libraries(mrt-generate PRIVATE mrt-musiccoca-lib)
+    target_compile_definitions(mrt-generate PRIVATE MRT_HAS_MUSICCOCA)
+endif()

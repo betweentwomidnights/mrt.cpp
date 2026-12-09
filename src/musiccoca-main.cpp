@@ -1,0 +1,62 @@
+#include "cli.h"
+#include "musiccoca.h"
+
+#include <chrono>
+#include <iostream>
+
+namespace {
+
+void usage(std::ostream & out) {
+    out << "Usage: mrt-musiccoca RESOURCES --text PROMPT [--seed N] [--no-mapper]\n"
+        << "       mrt-musiccoca RESOURCES --audio INPUT.wav\n"
+        << "Writes one row of 12 MusicCoCa style codes.\n";
+}
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--help") {
+        usage(std::cout);
+        return 0;
+    }
+    if (argc < 4) {
+        usage(std::cerr);
+        return 2;
+    }
+
+    try {
+        const std::string mode = argv[2];
+        uint32_t seed = 0;
+        bool mapper = true;
+        if (mode == "--text") {
+            for (int i = 4; i < argc; ++i) {
+                const std::string flag = argv[i];
+                if (flag == "--no-mapper") {
+                    mapper = false;
+                } else if (flag == "--seed" && i + 1 < argc) {
+                    seed = mrt::number<uint32_t>(argv[++i]);
+                } else {
+                    throw std::runtime_error("invalid MusicCoCa option: " + flag);
+                }
+            }
+        } else if (mode != "--audio" || argc != 4) {
+            throw std::runtime_error("expected --text PROMPT or --audio INPUT.wav");
+        }
+
+        const auto start = std::chrono::steady_clock::now();
+        mrt::MusicCoCa model(argv[1]);
+        const auto tokens = mode == "--text" ? model.from_text(argv[3], seed, mapper)
+                                              : model.from_audio(argv[3]);
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            std::cout << tokens[i] << (i + 1 == tokens.size() ? '\n' : ' ');
+        }
+        if (!std::cout) {
+            throw std::runtime_error("could not write MusicCoCa codes");
+        }
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::cerr << "MusicCoCa load and inference: " << seconds << " s\n";
+    } catch (const std::exception & error) {
+        std::cerr << "mrt-musiccoca: " << error.what() << '\n';
+        return 1;
+    }
+}
