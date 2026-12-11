@@ -51,6 +51,8 @@ The default rank-8 adapter trains 98,304 parameters on the query and value kerne
 
 The Spark smoke test used a synthetic six-second keys and bass pair. After 16 updates with 32-frame windows, the first window's loss fell from 2.78532 to 2.44237. The 385 KiB adapter merged into Q8_0 and produced a different six-second bass render in the C++ engine. This run measures training and export on a single synthetic pair.
 
+A matched paced comparison pinned both runs to CPU cores 0–7. The base and adapted models each met all 142 playback deadlines, with processing p95 of 28.75 ms and 28.45 ms respectively. An earlier unpinned adapted run missed 119 deadlines.
+
 ## Merge and listen
 
 The adapter file records the base checkpoint's SHA-256. The converter validates the match and merges the update before encoding projections for GGML.
