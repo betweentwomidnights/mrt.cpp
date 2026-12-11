@@ -50,6 +50,8 @@ Open [MRT3 Live](http://127.0.0.1:8765) in Edge or Chrome.
 
 Turn off **Use style prompt** or **Use style prompts** to generate from input audio and role alone. To add merged DnB LoRA checkpoints to the **Model** menu in both tabs, pass `-e MRT_DNB_LORA_10=/models/<10-percent>.gguf` and/or `-e MRT_DNB_LORA_FULL=/models/<full>.gguf` to `docker run`. Each checkpoint appears when its file is present in the mounted model directory.
 
+Click **Record** during a live session, then **Stop recording** to review a take and download the mix or both tracks as stereo 48 kHz WAVs. The browser matches each input block with its accompaniment before either passes through the monitor gains or playback buffer. A take lasts up to 10 minutes and stays in the page until you replace it or reload. Download the WAVs to keep them.
+
 The container runs one realtime session or offline render at a time. Offline playback uses the laptop's default audio output. In Realtime, raise **Input monitor** to hear your input through the selected output alongside the accompaniment. Input monitoring is local and defaults to 0%. Leave it at 0% when using direct monitoring on your interface. Use headphones for realtime accompaniment. The default 80 ms realtime browser buffer starts once a capture block is ready. The network and engine reading is the time from sending an input block to receiving the corresponding playback block through the tunnel. Realtime playback underruns count missed browser audio blocks. To choose a different transformer, pass `-e MRT_MODEL=/models/<model>.gguf` to `docker run`.
 
 ## Convert the checkpoint

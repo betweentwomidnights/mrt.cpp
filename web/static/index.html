@@ -79,7 +79,13 @@
         <h1>Live accompaniment</h1>
         <p>Play into your mic or audio interface. Hear MRT3 respond from the Spark.</p>
       </div>
-      <button id="transport" class="primary" disabled>Start session</button>
+      <div class="live-actions">
+        <div>
+          <button id="transport" class="primary" disabled>Start session</button>
+          <button id="record" type="button" class="quiet" disabled>Record</button>
+        </div>
+        <p id="record-status" class="hint"></p>
+      </div>
     </section>
     <div class="panels">
       <section class="panel" aria-labelledby="audio-title">
@@ -150,6 +156,15 @@
         <div><dt>Network + engine</dt><dd id="roundtrip">—</dd></div>
         <div><dt>Playback underruns</dt><dd id="underruns">—</dd></div>
       </dl>
+    </section>
+    <section id="last-take" class="panel monitor" aria-labelledby="take-title" hidden>
+      <div class="heading"><h2 id="take-title">Last recording</h2><span id="take-info" class="format"></span></div>
+      <audio id="take-player" controls preload="metadata" aria-label="Recording mix"></audio>
+      <div class="take-downloads">
+        <a id="take-mix" class="quiet" download="mrt3-mix.wav">Download mix</a>
+        <a id="take-input" class="quiet" download="mrt3-input.wav">Download input</a>
+        <a id="take-accompaniment" class="quiet" download="mrt3-accompaniment.wav">Download accompaniment</a>
+      </div>
     </section>
     <p id="message" class="message" role="status" aria-live="polite"></p>
     </div>

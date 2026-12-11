@@ -1,3 +1,5 @@
+import { frameBytes, sampleRate, stereoWav } from "./wav.js";
+
 const ui = Object.fromEntries([
   "track", "track-info", "offline-model", "offline-role", "offline-use-style", "offline-style",
   "render", "play", "seek", "position",
@@ -14,7 +16,6 @@ let playbackVersion = 0;
 let importVersion = 0;
 let importing = false;
 let renderJob;
-const sampleRate = 48000;
 
 function selectTab(selected) {
   for (const tab of tabs) {
@@ -138,32 +139,15 @@ function decode(bytes) {
 
 function wavBlob(audio) {
   const samples = audio.length;
-  const bytes = new ArrayBuffer(44 + samples * 4);
-  const view = new DataView(bytes);
-  function tag(offset, text) {
-    for (let index = 0; index < text.length; index++) view.setUint8(offset + index, text.charCodeAt(index));
-  }
-  tag(0, "RIFF");
-  view.setUint32(4, bytes.byteLength - 8, true);
-  tag(8, "WAVE");
-  tag(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 2, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 4, true);
-  view.setUint16(32, 4, true);
-  view.setUint16(34, 16, true);
-  tag(36, "data");
-  view.setUint32(40, samples * 4, true);
+  const view = new DataView(new ArrayBuffer(samples * frameBytes));
   const left = audio.getChannelData(0);
   const right = audio.numberOfChannels === 2 ? audio.getChannelData(1) : left;
   for (let index = 0; index < samples; index++) {
-    const at = 44 + index * 4;
+    const at = index * frameBytes;
     view.setInt16(at, Math.max(-32768, Math.min(32767, Math.round(left[index] * 32768))), true);
     view.setInt16(at + 2, Math.max(-32768, Math.min(32767, Math.round(right[index] * 32768))), true);
   }
-  return new Blob([bytes], { type: "audio/wav" });
+  return stereoWav([view], samples);
 }
 
 ui.track.addEventListener("change", async () => {

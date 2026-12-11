@@ -46,6 +46,15 @@ button:disabled, select:disabled, textarea:disabled, input:disabled { opacity: .
 h2 { font-size: 1.08rem; letter-spacing: -.02em; }
 .quiet { border: 1px solid #49564b; background: transparent; color: #e2e9df; padding: 4px 9px; border-radius: 6px; font-size: .78rem; }
 .quiet:hover:enabled { background: #29342c; }
+.live-actions { flex: 0 0 auto; }
+.live-actions > div, .take-downloads { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.live-actions .quiet { min-height: 36px; }
+#record[data-running="true"] { color: #f6e8df; background: #543328; }
+#record-status:empty { display: none; }
+#take-player { width: 100%; }
+.take-downloads { margin-top: 8px; }
+.take-downloads a { text-decoration: none; }
+.take-downloads a:hover { background: #29342c; }
 label { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: .84rem; font-weight: 630; margin: 10px 0 5px; }
 .style-toggle { align-items: center; justify-content: flex-start; }
 .style-toggle input { accent-color: var(--accent); }

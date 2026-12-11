@@ -1,3 +1,5 @@
+import { LiveRecording } from "./recording.js";
+
 const ui = Object.fromEntries([
   "connection", "transport", "input", "output", "buffer", "volume", "volume-value", "devices",
   "test-input", "input-monitor", "input-monitor-value",
@@ -8,6 +10,7 @@ const ui = Object.fromEntries([
 const media = navigator.mediaDevices;
 const canSelectOutput = typeof window.AudioContext?.prototype.setSinkId === "function";
 const setup = document.querySelectorAll(".setup");
+const recording = new LiveRecording();
 let session = null;
 let online = false;
 let checkingDevices = false;
@@ -33,6 +36,7 @@ function buttons() {
   ui.transport.dataset.running = Boolean(streaming);
   ui.transport.textContent = streaming ? (session.live ? "Stop session" : "Cancel") : "Start session";
   ui.mix.disabled = !styleEnabled || !ui["style-b"].value.trim();
+  recording.setLive(Boolean(session?.live));
 }
 
 async function checkConnection() {
@@ -110,6 +114,7 @@ ui.devices.addEventListener("click", async () => {
 function stop(current, reason = "") {
   if (session !== current) return;
   session = null;
+  recording.finish(true);
   if (current.socket?.readyState < WebSocket.CLOSING) current.socket.close();
   releaseTracks(current.stream);
   if (current.context && current.context.state !== "closed") {
@@ -147,6 +152,7 @@ function capture(current, data) {
   const sequence = new DataView(data.packet).getUint32(0, true);
   current.pending.set(sequence, performance.now());
   current.socket.send(data.packet);
+  recording.capture(sequence, data.packet);
   ui["output-level"].value = data.outputPeak;
   ui.underruns.textContent = data.underruns;
 }
@@ -187,6 +193,7 @@ function connect(current, config) {
       const elapsed = performance.now() - sent;
       current.rtt = current.rtt === undefined ? elapsed : 0.9 * current.rtt + 0.1 * elapsed;
       ui.roundtrip.textContent = current.rtt.toFixed(1) + " ms";
+      recording.receive(sequence, data);
       current.node.port.postMessage({ type: "audio", packet: data }, [data]);
     }
   };
@@ -242,6 +249,7 @@ async function start() {
   const config = { type: "start", model: ui.model.value, role: ui.role.value, prompts, mix: mixValue() };
   const current = { live: false, pending: new Map(), hasBlend: prompts.length === 2, mix: config.mix };
   if (session) stop(session);
+  recording.player.pause();
   session = current;
   status("loading", "Opening audio devices");
   buttons();
@@ -283,19 +291,22 @@ for (const [control, gain] of [["volume", "wetGain"], ["input-monitor", "dryGain
   });
 }
 ui.output.addEventListener("change", async () => {
-  if (!session?.context || session.testing || !canSelectOutput) return;
-  const context = session.context;
+  const context = session?.testing ? null : session?.context;
   try {
-    await context.setSinkId(ui.output.value);
+    if (context && canSelectOutput) await context.setSinkId(ui.output.value);
+    await recording.setOutput(ui.output.value);
   } catch (error) {
-    ui.output.value = context.sinkId;
+    if (context && canSelectOutput) ui.output.value = context.sinkId;
     ui.message.textContent = error.message;
   }
 });
 window.addEventListener("pagehide", () => { if (session) stop(session); });
 media?.addEventListener("devicechange", () => refreshDevices().catch(console.error));
 document.addEventListener("mrt-tab", ({ detail }) => {
-  if (detail === "offline" && session) stop(session);
+  if (detail === "offline") {
+    recording.player.pause();
+    if (session) stop(session);
+  }
   if (detail === "realtime" && media && !session) checkConnection();
 });
 refreshDevices().catch(console.error);

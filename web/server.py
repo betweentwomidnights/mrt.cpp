@@ -52,7 +52,7 @@ async def headers(request, response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Permissions-Policy"] = "microphone=(self), camera=(), speaker-selection=(self)"
     response.headers["Content-Security-Policy"] = (
-        f"default-src 'self'; connect-src 'self' ws://{request.host}; frame-ancestors 'none'"
+        f"default-src 'self'; connect-src 'self' ws://{request.host}; media-src 'self' blob:; frame-ancestors 'none'"
     )
 
 
