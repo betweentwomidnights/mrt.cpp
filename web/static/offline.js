@@ -1,5 +1,6 @@
 const ui = Object.fromEntries([
-  "track", "track-info", "offline-role", "offline-style", "render", "play", "seek", "position",
+  "track", "track-info", "offline-model", "offline-role", "offline-use-style", "offline-style",
+  "render", "play", "seek", "position",
   "dry", "dry-value", "wet", "wet-value", "mix-status", "offline-message",
 ].map(id => [id, document.getElementById(id)]));
 const tabs = [...document.querySelectorAll('[role="tab"]')];
@@ -59,8 +60,10 @@ function refresh() {
   ui.render.textContent = renderJob ? "Cancel render" : "Render accompaniment";
   ui.render.dataset.running = Boolean(renderJob);
   ui.track.disabled = Boolean(renderJob);
+  ui["offline-model"].disabled = Boolean(renderJob);
   ui["offline-role"].disabled = Boolean(renderJob);
-  ui["offline-style"].disabled = Boolean(renderJob);
+  ui["offline-use-style"].disabled = Boolean(renderJob);
+  ui["offline-style"].disabled = Boolean(renderJob) || !ui["offline-use-style"].checked;
   ui.play.disabled = !dry;
   ui.play.textContent = playback ? "Pause" : "Play";
   ui.seek.disabled = !dry;
@@ -210,8 +213,9 @@ ui.render.addEventListener("click", async () => {
     return;
   }
   const prompt = ui["offline-style"].value.trim();
-  if (!dry || !prompt) {
-    message("Choose an audio file and enter a style prompt.", true);
+  const styleEnabled = ui["offline-use-style"].checked;
+  if (!dry || (styleEnabled && !prompt)) {
+    message("Choose an audio file and enter a style prompt or turn it off.", true);
     return;
   }
   pause();
@@ -220,7 +224,10 @@ ui.render.addEventListener("click", async () => {
   message("Rendering accompaniment on the Spark…");
   refresh();
   try {
-    const settings = { type: "start", role: ui["offline-role"].value, prompts: [prompt] };
+    const settings = {
+      type: "start", model: ui["offline-model"].value, role: ui["offline-role"].value,
+      prompts: styleEnabled ? [prompt] : [],
+    };
     const response = await fetch("/render", {
       method: "POST",
       headers: { "X-MRT-Settings": encodeURIComponent(JSON.stringify(settings)) },
@@ -246,6 +253,7 @@ ui.render.addEventListener("click", async () => {
 });
 
 ui.play.addEventListener("click", () => playback ? pause() : play());
+ui["offline-use-style"].addEventListener("change", refresh);
 ui.seek.addEventListener("input", () => {
   seeking = true;
   showPosition(Number(ui.seek.value));

@@ -47,6 +47,9 @@ h2 { font-size: 1.08rem; letter-spacing: -.02em; }
 .quiet { border: 1px solid #49564b; background: transparent; color: #e2e9df; padding: 4px 9px; border-radius: 6px; font-size: .78rem; }
 .quiet:hover:enabled { background: #29342c; }
 label { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: .84rem; font-weight: 630; margin: 10px 0 5px; }
+.style-toggle { align-items: center; justify-content: flex-start; }
+.style-toggle input { accent-color: var(--accent); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 label span, .hint, .format, dt, label output { color: var(--muted); font-weight: 450; }
 select, textarea { min-width: 0; width: 100%; color: inherit; background: #111813; border: 1px solid #415044; border-radius: 6px; padding: 7px 9px; font-size: .87rem; }
 textarea { resize: vertical; min-height: 64px; }

@@ -28,6 +28,16 @@ MAX_WAV_BYTES = 44 + MAX_FRAMES * 4
 ACTIVE = web.AppKey("active", set)
 GPU = web.AppKey("gpu", asyncio.Lock)
 LOG = logging.getLogger("mrt-live")
+MODELS = {"base": ("MRT3 base", MODEL)}
+for model_id, label, variable in (
+    ("dnb-lora-10", "DnB LoRA · 10%", "MRT_DNB_LORA_10"),
+    ("dnb-lora-full", "DnB LoRA · Full", "MRT_DNB_LORA_FULL"),
+):
+    path = os.environ.get(variable)
+    if path and Path(path).is_file():
+        MODELS[model_id] = (label, path)
+    elif path:
+        LOG.warning("Checkpoint configured by %s is missing", variable)
 
 
 @web.middleware
@@ -64,13 +74,18 @@ def engine_args(config, weights, mode="--stream", source="-", output="-"):
     role = config.get("role")
     if role not in ROLES:
         raise ValueError("Choose an accompaniment role.")
+    model_id = config.get("model", "base")
+    if not isinstance(model_id, str) or model_id not in MODELS:
+        raise ValueError("Choose an available model.")
     prompts = config.get("prompts")
-    if (not isinstance(prompts, list) or len(prompts) not in (1, 2)
+    if (not isinstance(prompts, list) or len(prompts) > 2
             or any(not isinstance(text, str) or not text.strip() or len(text) > 280 or "\0" in text
                    for text in prompts)):
-        raise ValueError("Enter one or two prompts of up to 280 characters.")
-    args = [ENGINE, mode, MODEL, CODEC, str(source), str(output), "--backend", "cuda",
-            "--role", role, "--musiccoca", MUSICCOCA]
+        raise ValueError("Use up to two prompts of up to 280 characters each.")
+    args = [ENGINE, mode, MODELS[model_id][1], CODEC, str(source), str(output),
+            "--backend", "cuda", "--role", role]
+    if prompts:
+        args.extend(("--musiccoca", MUSICCOCA))
     for prompt in prompts:
         args.extend(("--prompt", prompt.strip()))
     if len(prompts) == 2:
@@ -235,7 +250,8 @@ async def home(_request):
 
 
 async def health(request):
-    return web.json_response({"service": "mrt-live", "busy": request.app[GPU].locked()})
+    models = [{"id": model_id, "label": label} for model_id, (label, _) in MODELS.items()]
+    return web.json_response({"service": "mrt-live", "busy": request.app[GPU].locked(), "models": models})
 
 
 async def shutdown(app):

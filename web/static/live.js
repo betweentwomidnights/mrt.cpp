@@ -1,6 +1,6 @@
 const ui = Object.fromEntries([
   "connection", "transport", "input", "output", "buffer", "volume", "volume-value", "devices",
-  "role", "style-a", "style-b", "mix", "mix-value", "input-level", "output-level",
+  "model", "role", "use-style", "style-a", "style-b", "mix", "mix-value", "input-level", "output-level",
   "roundtrip", "underruns", "message",
 ].map(id => [id, document.getElementById(id)]));
 
@@ -19,13 +19,16 @@ function status(state, label, message = "", error = false) {
 }
 
 function buttons() {
-  for (const field of setup) field.disabled = Boolean(session) || checkingDevices;
+  const configuring = Boolean(session) || checkingDevices;
+  for (const field of setup) field.disabled = configuring;
+  const styleEnabled = ui["use-style"].checked;
+  ui["style-a"].disabled = ui["style-b"].disabled = configuring || !styleEnabled;
   ui.devices.disabled = Boolean(session) || checkingDevices || !media;
   ui.output.disabled = !canSelectOutput;
   ui.transport.disabled = !session && (!online || !media || checkingDevices);
   ui.transport.dataset.running = Boolean(session);
   ui.transport.textContent = session ? (session.live ? "Stop session" : "Cancel") : "Start session";
-  ui.mix.disabled = !ui["style-b"].value.trim();
+  ui.mix.disabled = !styleEnabled || !ui["style-b"].value.trim();
 }
 
 async function checkConnection() {
@@ -35,7 +38,14 @@ async function checkConnection() {
     const health = await response.json();
     online = health.service === "mrt-live";
     if (!online) throw new Error();
-    if (!session) status("ready", health.busy ? "Spark busy" : "Spark online");
+    if (health.models) {
+      for (const select of document.querySelectorAll("[data-model]")) {
+        const selected = select.value;
+        select.replaceChildren(...health.models.map(({ id, label }) => new Option(label, id)));
+        if (health.models.some(({ id }) => id === selected)) select.value = selected;
+      }
+    }
+    if (!session && media) status("ready", health.busy ? "Spark busy" : "Spark online");
   } catch {
     online = false;
     if (!session) status("error", "Spark unavailable", "Check that the SSH tunnel and container are running.", true);
@@ -174,13 +184,15 @@ function connect(current, config) {
 }
 
 async function start() {
-  if (session || !ui["style-a"].reportValidity()) return;
-  const prompts = [ui["style-a"].value.trim(), ui["style-b"].value.trim()].filter(Boolean);
-  if (!ui["style-a"].value.trim()) {
+  if (session) return;
+  const styleEnabled = ui["use-style"].checked;
+  const promptA = ui["style-a"].value.trim();
+  if (styleEnabled && !promptA) {
     status("error", "Style A required", "Enter a prompt for Style A.", true);
     return;
   }
-  const config = { type: "start", role: ui.role.value, prompts, mix: mixValue() };
+  const prompts = styleEnabled ? [promptA, ui["style-b"].value.trim()].filter(Boolean) : [];
+  const config = { type: "start", model: ui.model.value, role: ui.role.value, prompts, mix: mixValue() };
   const current = { live: false, pending: new Map(), hasBlend: prompts.length === 2, mix: config.mix };
   session = current;
   status("loading", "Opening audio devices");
@@ -221,6 +233,7 @@ async function start() {
 }
 
 ui.transport.addEventListener("click", () => session ? stop(session) : start());
+ui["use-style"].addEventListener("change", buttons);
 ui["style-b"].addEventListener("input", buttons);
 ui.mix.addEventListener("input", mixValue);
 ui.volume.addEventListener("input", () => {
@@ -246,8 +259,8 @@ document.addEventListener("mrt-tab", ({ detail }) => {
   if (detail === "realtime" && media && !session) checkConnection();
 });
 refreshDevices().catch(console.error);
+checkConnection();
 if (media && window.AudioContext) {
-  checkConnection();
   setInterval(() => { if (!session && !online) checkConnection(); }, 5000);
 } else {
   status("error", "Browser audio unavailable", "Open MRT3 Live at its localhost address in a browser with Web Audio.", true);
