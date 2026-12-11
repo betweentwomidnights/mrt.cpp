@@ -22,6 +22,7 @@ CODEC = os.environ.get("MRT_CODEC", "/models/spectrostream-mrt3-F32.gguf")
 MUSICCOCA = os.environ.get("MRT_MUSICCOCA", "/musiccoca")
 ROLES = ("bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "bass+drums+other")
 FRAME_BYTES = 1920 * 2 * 2
+STREAM_LEAD = 5
 SEQUENCE = struct.Struct("<I")
 MAX_FRAMES = 48000 * 60 * 10
 MAX_WAV_BYTES = 44 + MAX_FRAMES * 4
@@ -140,6 +141,9 @@ async def stream_session(request):
                     config = await ws.receive_json()
                 weights = Path(scratch) / "weights.txt"
                 args, has_blend = engine_args(config, weights)
+                lead = STREAM_LEAD if config.get("earlyOutput") is True else 0
+                if lead:
+                    args.extend(("--stream-lead", str(lead)))
                 await ws.send_json({"type": "loading"})
                 process = await asyncio.create_subprocess_exec(
                     *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
@@ -148,7 +152,7 @@ async def stream_session(request):
                     async with asyncio.timeout(45):
                         for _ in range(16):
                             await exchange(process, bytes(FRAME_BYTES))
-                    await ws.send_json({"type": "ready"})
+                    await ws.send_json({"type": "ready", "outputLead": lead})
                     expected = 0
                     async for message in ws:
                         if message.type == WSMsgType.TEXT:

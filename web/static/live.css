@@ -74,6 +74,7 @@ meter::-webkit-meter-bar { background: #101612; border: 1px solid #334038; borde
 meter::-webkit-meter-optimum-value { background: var(--accent); }
 meter::-moz-meter-bar { background: var(--accent); }
 dl { display: flex; gap: 32px; margin: 15px 0 0; padding-top: 11px; border-top: 1px solid var(--border); }
+.live-timing { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 10px 16px; }
 dt { font-size: .77rem; }
 dd { margin: 1px 0 0; font: 600 1.15rem/1.4 ui-monospace, monospace; }
 input[type="file"] { width: 100%; min-width: 0; background: #111813; color: var(--muted); border: 1px solid #415044; border-radius: 6px; padding: 6px; font-size: .87rem; }

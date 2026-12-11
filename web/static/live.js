@@ -4,7 +4,7 @@ const ui = Object.fromEntries([
   "connection", "transport", "input", "output", "buffer", "volume", "volume-value", "devices",
   "test-input", "input-monitor", "input-monitor-value",
   "model", "role", "use-style", "style-a", "style-b", "mix", "mix-value", "input-level", "output-level",
-  "roundtrip", "underruns", "message",
+  "roundtrip", "browser-delay", "playout-hold", "device-latency", "underruns", "message",
 ].map(id => [id, document.getElementById(id)]));
 
 const media = navigator.mediaDevices;
@@ -154,7 +154,16 @@ function capture(current, data) {
   current.socket.send(data.packet);
   recording.capture(sequence, data.packet);
   ui["output-level"].value = data.outputPeak;
+  if (data.headroom !== null) {
+    current.headroom = current.headroom === undefined ? data.headroom : .9 * current.headroom + .1 * data.headroom;
+    ui["playout-hold"].textContent = current.headroom.toFixed(1) + " ms";
+  }
   ui.underruns.textContent = data.underruns;
+}
+
+function updateOutputLatency(context) {
+  const seconds = context.baseLatency + context.outputLatency;
+  ui["device-latency"].textContent = Number.isFinite(seconds) ? (seconds * 1000).toFixed(1) + " ms" : "—";
 }
 
 function connect(current, config) {
@@ -174,7 +183,12 @@ function connect(current, config) {
       if (event.type === "error") stop(current, event.message);
       if (event.type === "ready") {
         current.live = true;
-        current.node.port.postMessage({ type: "start" });
+        current.outputLead = event.outputLead ?? 0;
+        const playbackBlocks = Math.max(Number(ui.buffer.value), 2 - current.outputLead);
+        recording.startStream(current.outputLead);
+        current.node.port.postMessage({ type: "start", outputLead: current.outputLead, playbackBlocks });
+        ui["browser-delay"].textContent = playbackBlocks * 40 + " ms";
+        updateOutputLatency(current.context);
         status("live", "Live on Spark");
         buttons();
       }
@@ -193,7 +207,9 @@ function connect(current, config) {
       const elapsed = performance.now() - sent;
       current.rtt = current.rtt === undefined ? elapsed : 0.9 * current.rtt + 0.1 * elapsed;
       ui.roundtrip.textContent = current.rtt.toFixed(1) + " ms";
-      recording.receive(sequence, data);
+      const target = (sequence + current.outputLead) >>> 0;
+      recording.receive(target, data);
+      new DataView(data).setUint32(0, target, true);
       current.node.port.postMessage({ type: "audio", packet: data }, [data]);
     }
   };
@@ -218,7 +234,7 @@ async function openInput(current) {
   await context.audioWorklet.addModule("/static/duplex.js");
   if (session !== current) return;
   const node = new AudioWorkletNode(context, "mrt-duplex", {
-    outputChannelCount: [2], processorOptions: { bufferBlocks: Number(ui.buffer.value) },
+    outputChannelCount: [2],
   });
   current.node = node;
   node.port.onmessage = ({ data }) => capture(current, data);
@@ -246,15 +262,18 @@ async function start() {
     return;
   }
   const prompts = styleEnabled ? [promptA, ui["style-b"].value.trim()].filter(Boolean) : [];
-  const config = { type: "start", model: ui.model.value, role: ui.role.value, prompts, mix: mixValue() };
+  const config = {
+    type: "start", model: ui.model.value, role: ui.role.value, prompts, mix: mixValue(), earlyOutput: true,
+  };
   const current = { live: false, pending: new Map(), hasBlend: prompts.length === 2, mix: config.mix };
   if (session) stop(session);
   recording.player.pause();
   session = current;
   status("loading", "Opening audio devices");
   buttons();
-  ui.roundtrip.textContent = "—";
-  ui.underruns.textContent = "—";
+  for (const field of ["roundtrip", "browser-delay", "playout-hold", "device-latency", "underruns"]) {
+    ui[field].textContent = "—";
+  }
 
   try {
     await openInput(current);
@@ -293,7 +312,10 @@ for (const [control, gain] of [["volume", "wetGain"], ["input-monitor", "dryGain
 ui.output.addEventListener("change", async () => {
   const context = session?.testing ? null : session?.context;
   try {
-    if (context && canSelectOutput) await context.setSinkId(ui.output.value);
+    if (context && canSelectOutput) {
+      await context.setSinkId(ui.output.value);
+      updateOutputLatency(context);
+    }
     await recording.setOutput(ui.output.value);
   } catch (error) {
     if (context && canSelectOutput) ui.output.value = context.sinkId;

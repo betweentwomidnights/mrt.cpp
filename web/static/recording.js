@@ -17,6 +17,7 @@ export class LiveRecording {
     this.urls = [];
     this.live = false;
     this.exporting = false;
+    this.ahead = new Map();
     this.button.addEventListener("click", () => {
       if (this.take) this.finish();
       else if (this.live && !this.exporting) {
@@ -33,6 +34,12 @@ export class LiveRecording {
     this.refresh();
   }
 
+  startStream(lead) {
+    this.outputLead = lead;
+    this.nextInput = 0;
+    this.ahead.clear();
+  }
+
   refresh() {
     const active = Boolean(this.take?.open);
     const saving = Boolean(this.take && !active) || this.exporting;
@@ -42,10 +49,13 @@ export class LiveRecording {
   }
 
   capture(sequence, packet) {
+    this.nextInput = (sequence + 1) >>> 0;
+    const accompaniment = this.ahead.get(sequence);
+    this.ahead.delete(sequence);
     if (!this.take?.open) return;
-    const block = { input: new Uint8Array(packet, headerBytes) };
+    const block = { input: new Uint8Array(packet, headerBytes), accompaniment };
     this.take.blocks.push(block);
-    this.take.pending.set(sequence, block);
+    if (!accompaniment && sequence >= this.outputLead) this.take.pending.set(sequence, block);
     const count = this.take.blocks.length;
     const seconds = Math.floor(count * blockSeconds);
     if (count % 25 === 0) {
@@ -57,7 +67,13 @@ export class LiveRecording {
 
   receive(sequence, packet) {
     const block = this.take?.pending.get(sequence);
-    if (!block) return;
+    if (!block) {
+      // Keep just the audio for inputs the worklet has yet to capture.
+      if (((sequence - this.nextInput) >>> 0) < this.outputLead) {
+        this.ahead.set(sequence, new Uint8Array(packet.slice(headerBytes)));
+      }
+      return;
+    }
     block.accompaniment = new Uint8Array(packet.slice(headerBytes));
     this.take.pending.delete(sequence);
     if (!this.take.open && this.take.pending.size === 0) this.finish();

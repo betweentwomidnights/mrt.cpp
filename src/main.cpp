@@ -33,6 +33,8 @@ using mrt::number;
 using mrt::parse_row;
 
 constexpr size_t anticipation_frames = 8;
+// Two codec startup frames, plus the pipe writes before processing its input.
+constexpr size_t max_stream_lead = anticipation_frames - 3;
 
 constexpr std::array<const char *, 7> roles{{
     "bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "bass+drums+other",
@@ -48,6 +50,7 @@ void usage(std::ostream & out) {
         << "  --temperature T      Sampling temperature, 0 for greedy (default 1)\n"
         << "  --top-k K            Top-k, 1 to 1024 (default 30)\n"
         << "  --seed N             Sampling seed (default 0)\n"
+        << "  --stream-lead N      Pipe mode: deliver paired audio 0-5 frames early\n"
         << "  --force-tokens FILE  Token mode: 12 output codes per input frame\n"
         << "  --logits FILE        Token mode: record post-softcap FP32 logits\n"
         << "  --stats FILE         Token mode: per-frame timings as CSV\n"
@@ -83,6 +86,7 @@ struct Options {
     int threads = 8;
     uint32_t seed = 0;
     int role = -1;
+    size_t stream_lead = 0;
     bool raw_timing = false;
     bool split_encoder = false;
     bool pace = false;
@@ -118,6 +122,7 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         else if (flag == "--temperature") result.temperature = number<float>(value);
         else if (flag == "--top-k") result.top_k = number<int>(value);
         else if (flag == "--seed") result.seed = number<uint32_t>(value);
+        else if (stream && flag == "--stream-lead") result.stream_lead = number<size_t>(value);
         else if (!wav && flag == "--force-tokens") result.forced_path = value;
         else if (!wav && flag == "--logits") result.logits_path = value;
         else if (!wav && flag == "--stats") result.stats_path = value;
@@ -568,7 +573,7 @@ void stream_file(AccompanimentStream & stream, const std::vector<float> & input,
     std::cerr << frames << " streaming frames in " << elapsed << " s after model load\n";
 }
 
-void stream_pipe(AccompanimentStream & stream) {
+void stream_pipe(AccompanimentStream & stream, size_t lead) {
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) < 0 || _setmode(_fileno(stdout), _O_BINARY) < 0) {
         throw std::runtime_error("could not configure binary audio pipes");
@@ -587,7 +592,7 @@ void stream_pipe(AccompanimentStream & stream) {
             input[i] = int16_t(code) / 32768.0f;
         }
         bytes.fill(0);
-        if (tick >= anticipation_frames && !queue.empty()) {
+        if (tick >= anticipation_frames - lead && !queue.empty()) {
             for (size_t i = 0; i < n / 2; ++i) {
                 const auto value = std::clamp(0.5f * queue.front()[i], -1.0f, 1.0f);
                 const auto sample = static_cast<uint16_t>(std::min(std::lround(value * 32768.0f), 32767L));
@@ -598,8 +603,8 @@ void stream_pipe(AccompanimentStream & stream) {
         }
         std::cout.write(reinterpret_cast<const char *>(bytes.data()), n).flush();
         if (!std::cout) throw std::runtime_error("could not write stereo s16le output");
-        // Playout is delayed by eight input frames, so the current output is
-        // already queued. Deliver it before computing future accompaniment.
+        // The model anticipates eight frames. Deliver the queued output for
+        // input frame tick + lead before computing future accompaniment.
         if (stream.push(input, pcm)) queue.push_back(pcm);
         ++tick;
     }
@@ -613,6 +618,9 @@ void run_stream(const char * model_path, const char * codec_path, const char * i
         (pipe && (args.pace || args.raw_timing))) {
         throw std::runtime_error("use two WAV paths or both '-' for stereo 48 kHz s16le streaming");
     }
+    if (args.stream_lead > max_stream_lead || (!pipe && args.stream_lead != 0)) {
+        throw std::runtime_error("--stream-lead must be between 0 and 5 and requires streaming pipes");
+    }
     if (!pipe && std::filesystem::exists(output_path)) {
         throw std::runtime_error("WAV output already exists");
     }
@@ -620,7 +628,7 @@ void run_stream(const char * model_path, const char * codec_path, const char * i
     StyleControl style(args);
     AccompanimentStream stream(model_path, codec_path, args, style);
     if (pipe) {
-        stream_pipe(stream);
+        stream_pipe(stream, args.stream_lead);
     } else {
         stream_file(stream, mrt::read_wav_48k(input_path), output_path, args);
     }

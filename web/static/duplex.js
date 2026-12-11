@@ -3,9 +3,8 @@ const headerBytes = 4;
 const packetBytes = headerBytes + framesPerBlock * 4;
 
 class DuplexProcessor extends AudioWorkletProcessor {
-  constructor({ processorOptions }) {
+  constructor() {
     super();
-    this.delay = 1 + processorOptions.bufferBlocks;
     this.sequence = 0;
     this.offset = 0;
     this.active = false;
@@ -19,6 +18,8 @@ class DuplexProcessor extends AudioWorkletProcessor {
       if (data.type === "start") {
         this.offset = 0;
         this.inputPeak = 0;
+        this.delay = data.playbackBlocks;
+        this.outputLead = data.outputLead;
         this.active = true;
       } else if (data.type === "audio" && data.packet.byteLength === packetBytes) {
         const block = new DataView(data.packet);
@@ -26,6 +27,7 @@ class DuplexProcessor extends AudioWorkletProcessor {
         const playing = this.sequence - this.delay;
         if (sequence > playing || (sequence === playing && this.offset === 0)) {
           this.queue.set(sequence, block);
+          this.headroomFrames = (sequence - playing) * framesPerBlock - this.offset;
         }
       }
     };
@@ -52,7 +54,7 @@ class DuplexProcessor extends AudioWorkletProcessor {
         const playing = this.sequence - this.delay;
         this.playback = this.queue.get(playing);
         this.queue.delete(playing);
-        if (playing >= 0 && !this.playback) this.underruns++;
+        if (playing >= this.outputLead && !this.playback) this.underruns++;
       }
       const byte = headerBytes + offset * 4;
       this.capture.setInt16(byte, this.toPcm(left), true);
@@ -68,6 +70,7 @@ class DuplexProcessor extends AudioWorkletProcessor {
         const packet = this.capture.buffer;
         this.port.postMessage({
           packet, inputPeak: this.inputPeak, outputPeak: this.outputPeak, underruns: this.underruns,
+          headroom: this.headroomFrames === undefined ? null : 1000 * this.headroomFrames / sampleRate,
         }, [packet]);
         this.capture = new DataView(new ArrayBuffer(packetBytes));
         this.offset = 0;
