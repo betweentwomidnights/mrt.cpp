@@ -12,8 +12,8 @@ from gguf.quants import quant_shape_to_byte_shape
 import numpy as np
 from safetensors import safe_open
 
+from mrt3_lora import PREFIX, checkpoint_digest, load_adapter
 
-PREFIX = "params/depthformer/"
 CHECKPOINT_REVISION = "d432ee581d834114ee99e1b11cca1b1d91f5b61b"
 
 
@@ -67,13 +67,14 @@ def weight_format(key: str, output_type: str):
     return np.dtype("uint8"), GGMLQuantizationType.Q8_0
 
 
-def export(source: Path, output: Path, output_type: str = "f32"):
+def export(source: Path, output: Path, output_type: str = "f32", lora: Path | None = None):
     if output.exists():
         raise FileExistsError(output)
     with safe_open(source, framework="numpy") as weights:
         names = [key for key in weights.keys() if key.startswith(PREFIX)]
         if len(names) != 413:
             raise ValueError("expected all 413 MRT3 base transformer tensors")
+        factors = load_adapter(lora, source, weights) if lora else {}
 
         # Keep peak scratch memory to one transformed matrix. The temporary file
         # stays on the destination filesystem so the final rename is atomic.
@@ -84,6 +85,8 @@ def export(source: Path, output: Path, output_type: str = "f32"):
             writer.add_string("mrt3.checkpoint.revision", CHECKPOINT_REVISION)
             writer.add_uint32("mrt3.layout_version", 1)
             writer.add_string("mrt3.projection_encoding", output_type)
+            if lora:
+                writer.add_string("mrt3.lora.sha256", checkpoint_digest(lora))
             for key in names:
                 tensor = weights.get_slice(key)
                 shape = tuple(tensor.get_shape())
@@ -108,6 +111,11 @@ def export(source: Path, output: Path, output_type: str = "f32"):
                 writer.write_ti_data_to_file()
                 for key in names:
                     tensor = weights.get_tensor(key)
+                    if key in factors:
+                        a, b, scale = factors[key]
+                        tensor = tensor + (scale * (a @ b)).reshape(tensor.shape)
+                        if not np.isfinite(tensor).all():
+                            raise ValueError(f"non-finite merged kernel: {key}")
                     if key.endswith("/kernel"):
                         tensor = tensor.reshape(tensor.shape[0], -1)
                         # JAX's head output projections are already [output, input].
@@ -130,5 +138,6 @@ if __name__ == "__main__":
     parser.add_argument("gguf", type=Path)
     parser.add_argument("--outtype", choices=("f32", "f16", "q8_0"), default="f32",
                         help="storage type for transformer projections")
+    parser.add_argument("--lora", type=Path, help="merge an MRT3 LoRA before projection quantization")
     args = parser.parse_args()
-    export(args.checkpoint, args.gguf, args.outtype)
+    export(args.checkpoint, args.gguf, args.outtype, args.lora)

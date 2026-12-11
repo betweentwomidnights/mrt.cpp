@@ -4,6 +4,8 @@ Magenta RealTime 3 inference in C++ and GGML. The FP32 transformer runs on CPU a
 
 The first target is the NVIDIA DGX Spark (GB10, compute capability 12.1). GGML is pinned to the revision used by the sibling sa3.cpp checkout on the Spark. The port follows the [MRT3 v3.0.0 release](https://github.com/magenta/magenta-realtime/tree/v3.0.0), including its inference-time temporal attention weights.
 
+Train accompaniment LoRAs from synchronized stems and merge them into the GGUF used by the native engine. [LoRA training guide](docs/LORA.md)
+
 ## Build on the Spark
 
 ```sh
