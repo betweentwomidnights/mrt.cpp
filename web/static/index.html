@@ -7,6 +7,7 @@
   <title>MRT3 Live</title>
   <link rel="stylesheet" href="/static/live.css">
   <script type="module" src="/static/live.js"></script>
+  <script type="module" src="/static/offline.js"></script>
 </head>
 <body>
   <main>
@@ -14,6 +15,62 @@
       <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> MRT3 Live</div>
       <span id="connection" class="connection" data-state="waiting"><i></i><span>Connecting to Spark</span></span>
     </header>
+    <nav class="tabs" role="tablist" aria-label="Generation mode">
+      <button id="tab-offline" type="button" role="tab" aria-selected="true" aria-controls="offline">Offline</button>
+      <button id="tab-realtime" type="button" role="tab" aria-selected="false" aria-controls="realtime" tabindex="-1">Realtime</button>
+    </nav>
+    <div id="offline" role="tabpanel" aria-labelledby="tab-offline">
+      <section class="intro">
+        <div>
+          <h1>Offline accompaniment</h1>
+          <p>Import a track and hear it together with the accompaniment from the Spark.</p>
+        </div>
+        <button id="render" class="primary" disabled>Render accompaniment</button>
+      </section>
+      <div class="panels">
+        <section class="panel" aria-labelledby="track-title">
+          <div class="heading"><h2 id="track-title">Input audio</h2></div>
+          <label for="track">Audio file</label>
+          <input type="file" id="track" accept="audio/*,.wav,.flac,.mp3,.m4a,.ogg,.aif,.aiff">
+          <p id="track-info" class="hint">Choose a mono or stereo file up to 10 minutes.</p>
+        </section>
+        <section class="panel" aria-labelledby="offline-style-title">
+          <div class="heading"><h2 id="offline-style-title">Accompaniment</h2></div>
+          <label for="offline-role">Role</label>
+          <select id="offline-role">
+            <option value="bass+drums+other">Full band</option>
+            <option value="bass+drums">Bass + drums</option>
+            <option value="bass+other">Bass + other</option>
+            <option value="drums+other">Drums + other</option>
+            <option value="bass">Bass</option>
+            <option value="drums">Drums</option>
+            <option value="other">Other</option>
+          </select>
+          <label for="offline-style">Style prompt</label>
+          <textarea id="offline-style" rows="2" maxlength="280" required>Jazz funk with electric bass, Rhodes and pocket drums</textarea>
+        </section>
+      </div>
+      <section class="panel monitor" aria-labelledby="mix-title">
+        <div class="heading"><h2 id="mix-title">Playback mix</h2><span id="mix-status" class="format">Waiting for audio</span></div>
+        <div class="preview-transport">
+          <button id="play" type="button" class="quiet" disabled>Play</button>
+          <input id="seek" type="range" min="0" max="1" step="0.01" value="0" aria-label="Playback position" disabled>
+          <time id="position">0:00 / 0:00</time>
+        </div>
+        <div class="pair mix-levels">
+          <div>
+            <label for="dry">Input audio <output id="dry-value">50%</output></label>
+            <input id="dry" type="range" min="0" max="100" value="50">
+          </div>
+          <div>
+            <label for="wet">Accompaniment <output id="wet-value">50%</output></label>
+            <input id="wet" type="range" min="0" max="100" value="50" disabled>
+          </div>
+        </div>
+      </section>
+      <p id="offline-message" class="message" role="status" aria-live="polite"></p>
+    </div>
+    <div id="realtime" role="tabpanel" aria-labelledby="tab-realtime" hidden>
     <section class="intro">
       <div>
         <h1>Live accompaniment</h1>
@@ -84,6 +141,7 @@
       </dl>
     </section>
     <p id="message" class="message" role="status" aria-live="polite"></p>
+    </div>
   </main>
 </body>
 </html>

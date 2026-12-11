@@ -1,13 +1,16 @@
-"""Loopback browser bridge for the native MRT3 PCM stream."""
+"""Loopback browser bridge for native MRT3 rendering and streaming."""
 
 import asyncio
 from contextlib import suppress
+import json
 import logging
 import os
 from pathlib import Path
 import re
 import struct
 from tempfile import TemporaryDirectory
+from urllib.parse import unquote
+import wave
 
 from aiohttp import WSMsgType, web
 
@@ -20,7 +23,10 @@ MUSICCOCA = os.environ.get("MRT_MUSICCOCA", "/musiccoca")
 ROLES = ("bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "bass+drums+other")
 FRAME_BYTES = 1920 * 2 * 2
 SEQUENCE = struct.Struct("<I")
+MAX_FRAMES = 48000 * 60 * 10
+MAX_WAV_BYTES = 44 + MAX_FRAMES * 4
 ACTIVE = web.AppKey("active", set)
+GPU = web.AppKey("gpu", asyncio.Lock)
 LOG = logging.getLogger("mrt-live")
 
 
@@ -52,7 +58,7 @@ def write_weights(path, mix):
     temporary.replace(path)
 
 
-def engine_args(config, weights):
+def engine_args(config, weights, mode="--stream", source="-", output="-"):
     if not isinstance(config, dict) or config.get("type") != "start":
         raise ValueError("Start the session before sending audio.")
     role = config.get("role")
@@ -63,7 +69,7 @@ def engine_args(config, weights):
             or any(not isinstance(text, str) or not text.strip() or len(text) > 280 or "\0" in text
                    for text in prompts)):
         raise ValueError("Enter one or two prompts of up to 280 characters.")
-    args = [ENGINE, "--stream", MODEL, CODEC, "-", "-", "--backend", "cuda",
+    args = [ENGINE, mode, MODEL, CODEC, str(source), str(output), "--backend", "cuda",
             "--role", role, "--musiccoca", MUSICCOCA]
     for prompt in prompts:
         args.extend(("--prompt", prompt.strip()))
@@ -80,7 +86,8 @@ async def exchange(process, pcm):
 
 
 async def stop_engine(process):
-    process.stdin.close()
+    if process.stdin:
+        process.stdin.close()
     if process.returncode is None:
         with suppress(ProcessLookupError):
             process.terminate()
@@ -92,12 +99,22 @@ async def stop_engine(process):
         await process.wait()
 
 
-async def stream(request):
+def available_gpu(request):
     if request.headers.get("Origin") != f"http://{request.host}":
         raise web.HTTPForbidden(text="Open the UI through localhost.")
+    gpu = request.app[GPU]
+    if gpu.locked():
+        raise web.HTTPServiceUnavailable(text="The Spark is busy. Stop the active session or wait for the render.")
+    return gpu
+
+
+async def stream(request):
+    async with available_gpu(request):
+        return await stream_session(request)
+
+
+async def stream_session(request):
     active = request.app[ACTIVE]
-    if active:
-        raise web.HTTPServiceUnavailable(text="A Spark session is already running.")
     ws = web.WebSocketResponse(max_msg_size=16384, compress=False, heartbeat=15)
     active.add(ws)
     try:
@@ -150,12 +167,75 @@ async def stream(request):
     return ws
 
 
+async def save_audio(request, path):
+    if request.content_type != "audio/wav":
+        raise web.HTTPUnsupportedMediaType(text="Upload 48 kHz stereo PCM16 WAV audio.")
+    if request.content_length and request.content_length > MAX_WAV_BYTES:
+        raise web.HTTPRequestEntityTooLarge(max_size=MAX_WAV_BYTES, actual_size=request.content_length)
+    uploaded = 0
+    with path.open("wb") as target:
+        async for chunk in request.content.iter_chunked(256 * 1024):
+            uploaded += len(chunk)
+            if uploaded > MAX_WAV_BYTES:
+                raise web.HTTPRequestEntityTooLarge(max_size=MAX_WAV_BYTES, actual_size=uploaded)
+            target.write(chunk)
+    with wave.open(str(path), "rb") as audio:
+        if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (48000, 2, 2):
+            raise ValueError("Use 48 kHz stereo PCM16 audio.")
+        frames = audio.getnframes()
+        if not 0 < frames <= MAX_FRAMES:
+            raise ValueError("Choose a track between zero and ten minutes long.")
+        audio.setpos(frames - 1)
+        if len(audio.readframes(1)) != 4:
+            raise ValueError("The WAV upload is incomplete.")
+
+
+async def render(request):
+    gpu = available_gpu(request)
+    with TemporaryDirectory(prefix="mrt-offline-") as scratch:
+        source = Path(scratch) / "input.wav"
+        output = Path(scratch) / "accompaniment.wav"
+        async with gpu:
+            try:
+                config = json.loads(unquote(request.headers.get("X-MRT-Settings", "")))
+                args, _ = engine_args(config, Path(scratch) / "weights.txt", "--wav", source, output)
+                await save_audio(request, source)
+            except (ValueError, wave.Error, EOFError) as error:
+                raise web.HTTPBadRequest(text=str(error) or "Invalid WAV audio.") from error
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL
+                )
+                try:
+                    async with asyncio.timeout(900):
+                        if await process.wait() != 0:
+                            raise OSError("MRT3 render failed.")
+                finally:
+                    await stop_engine(process)
+            except TimeoutError as error:
+                raise web.HTTPGatewayTimeout(text="The Spark render timed out.") from error
+            except OSError as error:
+                LOG.exception("Spark render failed")
+                raise web.HTTPInternalServerError(text="MRT3 could not render this track. Check the container log.") from error
+
+        response = web.StreamResponse(headers={
+            "Content-Type": "audio/wav",
+            "Content-Length": str(output.stat().st_size),
+        })
+        await response.prepare(request)
+        with output.open("rb") as rendered:
+            while chunk := rendered.read(256 * 1024):
+                await response.write(chunk)
+        await response.write_eof()
+        return response
+
+
 async def home(_request):
     return web.FileResponse(STATIC / "index.html")
 
 
 async def health(request):
-    return web.json_response({"service": "mrt-live", "busy": bool(request.app[ACTIVE])})
+    return web.json_response({"service": "mrt-live", "busy": request.app[GPU].locked()})
 
 
 async def shutdown(app):
@@ -166,11 +246,13 @@ async def shutdown(app):
 def make_app():
     app = web.Application(middlewares=[loopback])
     app[ACTIVE] = set()
+    app[GPU] = asyncio.Lock()
     app.on_response_prepare.append(headers)
     app.on_shutdown.append(shutdown)
     app.router.add_get("/", home)
     app.router.add_get("/health", health)
     app.router.add_get("/stream", stream)
+    app.router.add_post("/render", render)
     app.router.add_static("/static", STATIC)
     return app
 

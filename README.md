@@ -21,7 +21,7 @@ The depth decoder keeps one GGML graph per RVQ level so CUDA can replay it acros
 
 For Vulkan, install Vulkan development headers, `glslc`, and the SPIR-V Headers CMake package, then configure with `-DMRT_VULKAN=ON`. Select `--backend vulkan` at runtime. See [the benchmark and profiling commands](docs/BENCHMARKS.md).
 
-## Play live from a browser
+## Use the browser interface
 
 Build the CUDA image on the Spark after initializing the GGML submodule. The image builds MRT3 with CUDA Graphs and native MusicCoCa and uses the Q8_0 transformer by default. The model and MusicCoCa directories are mounted read-only.
 
@@ -41,9 +41,12 @@ Open a tunnel from the laptop and keep it running while you play.
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 spark-c7ca
 ```
 
-Open [MRT3 Live](http://127.0.0.1:8765) in Edge or Chrome. Click **Find devices**, allow microphone access, and select your mic or interface. Choose the accompaniment role and style, then click **Start session**. Adjust the style blend and accompaniment volume while playing. Click **Stop session** to release the mic and the Spark session.
+Open [MRT3 Live](http://127.0.0.1:8765) in Edge or Chrome.
 
-The page plays the accompaniment through the selected output. Use headphones for the accompaniment and enable direct monitoring on your interface if you want to hear your input in the headphones. The default 80 ms browser buffer starts once a capture block is ready. The network and engine reading is the time from sending an input block to receiving the corresponding playback block through the tunnel. Playback underruns count missed browser audio blocks. To choose a different transformer, pass `-e MRT_MODEL=/models/<model>.gguf` to `docker run`.
+- **Offline** imports a mono or stereo track that the browser can decode, up to 10 minutes and 256 MB. Pick a role and prompt, then click **Render accompaniment**. The Spark returns an aligned accompaniment. Playback uses one playhead and separate levels for the input and accompaniment. The mix stays available when you switch tabs.
+- **Realtime** uses your mic or audio interface. Click **Find devices**, allow microphone access, and select the input. Choose a role and style, then click **Start session**. You can adjust the blend and volume while playing. **Stop session** or switch to Offline to release the mic.
+
+The container runs one realtime session or offline render at a time. Offline playback uses the laptop's default audio output. Realtime plays the accompaniment through the selected output. Use headphones for realtime accompaniment and enable direct monitoring on your interface if you want to hear your input in the headphones. The default 80 ms realtime browser buffer starts once a capture block is ready. The network and engine reading is the time from sending an input block to receiving the corresponding playback block through the tunnel. Realtime playback underruns count missed browser audio blocks. To choose a different transformer, pass `-e MRT_MODEL=/models/<model>.gguf` to `docker run`.
 
 ## Convert the checkpoint
 

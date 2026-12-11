@@ -241,6 +241,10 @@ ui.output.addEventListener("change", async () => {
 });
 window.addEventListener("pagehide", () => { if (session) stop(session); });
 media?.addEventListener("devicechange", () => refreshDevices().catch(console.error));
+document.addEventListener("mrt-tab", ({ detail }) => {
+  if (detail === "offline" && session) stop(session);
+  if (detail === "realtime" && media && !session) checkConnection();
+});
 refreshDevices().catch(console.error);
 if (media && window.AudioContext) {
   checkConnection();
