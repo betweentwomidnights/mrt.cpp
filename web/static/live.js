@@ -1,5 +1,6 @@
 const ui = Object.fromEntries([
   "connection", "transport", "input", "output", "buffer", "volume", "volume-value", "devices",
+  "test-input", "input-monitor", "input-monitor-value",
   "model", "role", "use-style", "style-a", "style-b", "mix", "mix-value", "input-level", "output-level",
   "roundtrip", "underruns", "message",
 ].map(id => [id, document.getElementById(id)]));
@@ -20,14 +21,17 @@ function status(state, label, message = "", error = false) {
 
 function buttons() {
   const configuring = Boolean(session) || checkingDevices;
+  const streaming = session && !session.testing;
   for (const field of setup) field.disabled = configuring;
   const styleEnabled = ui["use-style"].checked;
   ui["style-a"].disabled = ui["style-b"].disabled = configuring || !styleEnabled;
   ui.devices.disabled = Boolean(session) || checkingDevices || !media;
+  ui["test-input"].disabled = Boolean(streaming) || checkingDevices || !media || !window.AudioContext;
+  ui["test-input"].textContent = session?.testing ? "Stop test" : "Test input";
   ui.output.disabled = !canSelectOutput;
-  ui.transport.disabled = !session && (!online || !media || checkingDevices);
-  ui.transport.dataset.running = Boolean(session);
-  ui.transport.textContent = session ? (session.live ? "Stop session" : "Cancel") : "Start session";
+  ui.transport.disabled = !streaming && (!online || !media || !window.AudioContext || checkingDevices);
+  ui.transport.dataset.running = Boolean(streaming);
+  ui.transport.textContent = streaming ? (session.live ? "Stop session" : "Cancel") : "Start session";
   ui.mix.disabled = !styleEnabled || !ui["style-b"].value.trim();
 }
 
@@ -113,7 +117,11 @@ function stop(current, reason = "") {
   }
   ui["input-level"].value = 0;
   ui["output-level"].value = 0;
-  status(reason ? "error" : "ready", reason ? "Session ended" : "Spark online", reason, Boolean(reason));
+  if (reason) {
+    status("error", current.testing ? "Input test ended" : "Session ended", reason, true);
+  } else {
+    status(online ? "ready" : "error", online ? "Spark online" : "Spark unavailable");
+  }
   buttons();
 }
 
@@ -124,7 +132,9 @@ function mixValue() {
 }
 
 function capture(current, data) {
-  if (session !== current || !current.live || current.socket.readyState !== WebSocket.OPEN) return;
+  if (session !== current) return;
+  ui["input-level"].value = data.inputPeak;
+  if (!data.packet || !current.live || current.socket.readyState !== WebSocket.OPEN) return;
   if (current.pending.size >= 8) {
     stop(current, "Audio fell more than eight blocks behind. Start a fresh session.");
     return;
@@ -137,7 +147,6 @@ function capture(current, data) {
   const sequence = new DataView(data.packet).getUint32(0, true);
   current.pending.set(sequence, performance.now());
   current.socket.send(data.packet);
-  ui["input-level"].value = data.inputPeak;
   ui["output-level"].value = data.outputPeak;
   ui.underruns.textContent = data.underruns;
 }
@@ -183,8 +192,46 @@ function connect(current, config) {
   };
 }
 
+async function openInput(current) {
+  const device = ui.input.value;
+  const context = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+  current.context = context;
+  if (context.sampleRate !== 48000) throw new Error("The browser could not start a 48 kHz audio context.");
+  await context.resume();
+  if (session !== current) return;
+  current.stream = await microphone(device);
+  if (session !== current) {
+    releaseTracks(current.stream);
+    return;
+  }
+  current.stream.getAudioTracks()[0].addEventListener("ended", () => stop(current, "The input device was disconnected."));
+  await refreshDevices();
+  if (session !== current) return;
+  if (!current.testing && canSelectOutput && ui.output.value) await context.setSinkId(ui.output.value);
+  await context.audioWorklet.addModule("/static/duplex.js");
+  if (session !== current) return;
+  const node = new AudioWorkletNode(context, "mrt-duplex", {
+    outputChannelCount: [2], processorOptions: { bufferBlocks: Number(ui.buffer.value) },
+  });
+  current.node = node;
+  node.port.onmessage = ({ data }) => capture(current, data);
+  node.onprocessorerror = () => stop(current, "The browser audio processor stopped.");
+  const source = context.createMediaStreamSource(current.stream);
+  source.connect(node);
+  if (current.testing) {
+    node.connect(context.destination);
+    return;
+  }
+  current.wetGain = context.createGain();
+  current.wetGain.gain.value = Number(ui.volume.value) / 100;
+  node.connect(current.wetGain).connect(context.destination);
+  current.dryGain = context.createGain();
+  current.dryGain.gain.value = Number(ui["input-monitor"].value) / 100;
+  source.connect(current.dryGain).connect(context.destination);
+}
+
 async function start() {
-  if (session) return;
+  if (session && !session.testing) return;
   const styleEnabled = ui["use-style"].checked;
   const promptA = ui["style-a"].value.trim();
   if (styleEnabled && !promptA) {
@@ -194,6 +241,7 @@ async function start() {
   const prompts = styleEnabled ? [promptA, ui["style-b"].value.trim()].filter(Boolean) : [];
   const config = { type: "start", model: ui.model.value, role: ui.role.value, prompts, mix: mixValue() };
   const current = { live: false, pending: new Map(), hasBlend: prompts.length === 2, mix: config.mix };
+  if (session) stop(session);
   session = current;
   status("loading", "Opening audio devices");
   buttons();
@@ -201,49 +249,41 @@ async function start() {
   ui.underruns.textContent = "—";
 
   try {
-    const context = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
-    current.context = context;
-    if (context.sampleRate !== 48000) throw new Error("The browser could not start a 48 kHz audio context.");
-    await context.resume();
-    if (session !== current) return;
-    current.stream = await microphone(ui.input.value);
-    if (session !== current) {
-      releaseTracks(current.stream);
-      return;
-    }
-    current.stream.getAudioTracks()[0].addEventListener("ended", () => stop(current, "The input device was disconnected."));
-    await refreshDevices();
-    if (canSelectOutput && ui.output.value) await context.setSinkId(ui.output.value);
-    await context.audioWorklet.addModule("/static/duplex.js");
-    if (session !== current) return;
-    const node = new AudioWorkletNode(context, "mrt-duplex", {
-      outputChannelCount: [2], processorOptions: { bufferBlocks: Number(ui.buffer.value) },
-    });
-    current.node = node;
-    current.gain = context.createGain();
-    current.gain.gain.value = Number(ui.volume.value) / 100;
-    node.port.onmessage = ({ data }) => capture(current, data);
-    node.onprocessorerror = () => stop(current, "The browser audio processor stopped.");
-    context.createMediaStreamSource(current.stream).connect(node);
-    node.connect(current.gain).connect(context.destination);
-    connect(current, config);
+    await openInput(current);
+    if (session === current) connect(current, config);
   } catch (error) {
     stop(current, error.message);
   }
 }
 
-ui.transport.addEventListener("click", () => session ? stop(session) : start());
+ui["test-input"].addEventListener("click", async () => {
+  if (session) {
+    if (session.testing) stop(session);
+    return;
+  }
+  const current = { testing: true };
+  session = current;
+  status("loading", "Opening input");
+  buttons();
+  try {
+    await openInput(current);
+    if (session === current) status("ready", "Testing input");
+  } catch (error) {
+    stop(current, error.message);
+  }
+});
+ui.transport.addEventListener("click", () => session && !session.testing ? stop(session) : start());
 ui["use-style"].addEventListener("change", buttons);
 ui["style-b"].addEventListener("input", buttons);
 ui.mix.addEventListener("input", mixValue);
-ui.volume.addEventListener("input", () => {
-  ui["volume-value"].value = ui.volume.value + "%";
-  if (session?.gain) {
-    session.gain.gain.setTargetAtTime(Number(ui.volume.value) / 100, session.context.currentTime, 0.02);
-  }
-});
+for (const [control, gain] of [["volume", "wetGain"], ["input-monitor", "dryGain"]]) {
+  ui[control].addEventListener("input", () => {
+    ui[control + "-value"].value = ui[control].value + "%";
+    session?.[gain]?.gain.setTargetAtTime(Number(ui[control].value) / 100, session.context.currentTime, 0.02);
+  });
+}
 ui.output.addEventListener("change", async () => {
-  if (!session?.context || !canSelectOutput) return;
+  if (!session?.context || session.testing || !canSelectOutput) return;
   const context = session.context;
   try {
     await context.setSinkId(ui.output.value);

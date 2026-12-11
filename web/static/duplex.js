@@ -17,6 +17,8 @@ class DuplexProcessor extends AudioWorkletProcessor {
     this.outputPeak = 0;
     this.port.onmessage = ({ data }) => {
       if (data.type === "start") {
+        this.offset = 0;
+        this.inputPeak = 0;
         this.active = true;
       } else if (data.type === "audio" && data.packet.byteLength === packetBytes) {
         const block = new DataView(data.packet);
@@ -30,10 +32,21 @@ class DuplexProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs) {
-    if (!this.active) return true;
     const [inputLeft, inputRight = inputLeft] = inputs[0];
     const [outputLeft, outputRight] = outputs[0];
     for (let i = 0; i < outputLeft.length; i++) {
+      const left = inputLeft?.[i] ?? 0;
+      const right = inputRight?.[i] ?? 0;
+      this.inputPeak = Math.max(this.inputPeak, Math.abs(left), Math.abs(right));
+      if (!this.active) {
+        if (++this.offset === framesPerBlock) {
+          this.port.postMessage({ inputPeak: this.inputPeak });
+          this.offset = 0;
+          this.inputPeak = 0;
+        }
+        continue;
+      }
+
       const offset = this.offset;
       if (!offset) {
         const playing = this.sequence - this.delay;
@@ -42,15 +55,12 @@ class DuplexProcessor extends AudioWorkletProcessor {
         if (playing >= 0 && !this.playback) this.underruns++;
       }
       const byte = headerBytes + offset * 4;
-      const left = inputLeft?.[i] ?? 0;
-      const right = inputRight?.[i] ?? 0;
       this.capture.setInt16(byte, this.toPcm(left), true);
       this.capture.setInt16(byte + 2, this.toPcm(right), true);
       const wetLeft = this.playback ? this.playback.getInt16(byte, true) / 32768 : 0;
       const wetRight = this.playback ? this.playback.getInt16(byte + 2, true) / 32768 : 0;
       outputLeft[i] = wetLeft;
       outputRight[i] = wetRight;
-      this.inputPeak = Math.max(this.inputPeak, Math.abs(left), Math.abs(right));
       this.outputPeak = Math.max(this.outputPeak, Math.abs(wetLeft), Math.abs(wetRight));
 
       if (++this.offset === framesPerBlock) {

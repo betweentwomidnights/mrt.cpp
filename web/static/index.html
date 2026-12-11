@@ -89,24 +89,30 @@
         </div>
         <label for="input">Input device</label>
         <select id="input" class="setup"><option value="">System default</option></select>
+        <div class="input-check">
+          <div class="meter-row"><span>Input level</span><meter id="input-level" min="0" max="1" value="0" aria-label="Input peak level"></meter></div>
+          <button id="test-input" type="button" class="quiet" disabled>Test input</button>
+        </div>
         <label for="output">Output device</label>
         <select id="output"><option value="">System default</option></select>
+        <label for="buffer">Playback buffer</label>
+        <select id="buffer" class="setup">
+          <option value="1">40 ms</option>
+          <option value="2" selected>80 ms</option>
+          <option value="3">120 ms</option>
+          <option value="4">160 ms</option>
+        </select>
         <div class="pair">
           <div>
-            <label for="buffer">Playback buffer</label>
-            <select id="buffer" class="setup">
-              <option value="1">40 ms</option>
-              <option value="2" selected>80 ms</option>
-              <option value="3">120 ms</option>
-              <option value="4">160 ms</option>
-            </select>
+            <label for="input-monitor">Input monitor <output id="input-monitor-value">0%</output></label>
+            <input id="input-monitor" type="range" min="0" max="100" value="0">
           </div>
           <div>
             <label for="volume">Accompaniment <output id="volume-value">70%</output></label>
             <input id="volume" type="range" min="0" max="100" value="70">
           </div>
         </div>
-        <p class="hint">Use headphones to keep the accompaniment out of the mic.</p>
+        <p class="hint">Use headphones. Leave Input monitor at 0% if your interface already monitors your input.</p>
       </section>
       <section class="panel" aria-labelledby="style-title">
         <div class="heading"><h2 id="style-title">Accompaniment</h2></div>
@@ -139,7 +145,6 @@
     </div>
     <section class="panel monitor" aria-labelledby="monitor-title">
       <div class="heading"><h2 id="monitor-title">Signal monitor</h2><span class="format">48 kHz · 40 ms blocks</span></div>
-      <div class="meter-row"><span>Mic input</span><meter id="input-level" min="0" max="1" value="0" aria-label="Microphone peak level"></meter></div>
       <div class="meter-row"><span>MRT3 output</span><meter id="output-level" min="0" max="1" value="0" aria-label="Accompaniment peak level"></meter></div>
       <dl>
         <div><dt>Network + engine</dt><dd id="roundtrip">—</dd></div>
