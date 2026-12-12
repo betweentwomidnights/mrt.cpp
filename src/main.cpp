@@ -55,6 +55,7 @@ void usage(std::ostream & out) {
         << "  --top-k K            Top-k, 1 to 1024 (default 30)\n"
         << "  --seed N             Sampling seed (default 0)\n"
         << "  --stream-lead N      Pipe mode: deliver paired audio 0-5 frames early\n"
+        << "  --stream-timing      Pipe mode: append previous tick's three uint32 LE stage times in microseconds\n"
         << "  --force-tokens FILE  Token mode: 12 output codes per input frame\n"
         << "  --logits FILE        Token mode: record post-softcap FP32 logits\n"
         << "  --stats FILE         Token mode: per-frame timings as CSV\n"
@@ -96,6 +97,7 @@ struct Options {
     bool raw_timing = false;
     bool split_encoder = false;
     bool pace = false;
+    bool stream_timing = false;
     bool style_mapper = true;
 };
 
@@ -105,6 +107,10 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         const std::string flag = argv[i];
         if (stream && flag == "--pace") {
             result.pace = true;
+            continue;
+        }
+        if (stream && flag == "--stream-timing") {
+            result.stream_timing = true;
             continue;
         }
         if (wav && flag == "--raw-timing") {
@@ -566,6 +572,8 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
 }
 
 
+using StreamTiming = std::array<uint32_t, 3>;
+
 class AccompanimentStream {
 public:
     AccompanimentStream(const char * model_path, const char * codec_path,
@@ -573,18 +581,26 @@ public:
         : args_(args), style_(style), condition_(wav_conditioning(args, style.tokens())), rng_(args.seed),
           codec_(codec_path, args.backend, args.threads), model_(model_path, args.backend, args.threads) {}
 
-    bool push(const mrt::PCMFrame & input, mrt::PCMFrame & result) {
+    bool push(const mrt::PCMFrame & input, mrt::PCMFrame & result, StreamTiming * timing = nullptr) {
+        const auto begin = timing ? Clock::now() : Clock::time_point{};
         mrt::InputCodes codes{};
         {
             mrt::ProfileRange profile("mrt.codec_encode");
-            if (!codec_.encode_frame(input, codes)) return false;
+            if (!codec_.encode_frame(input, codes)) {
+                if (timing) *timing = {elapsed_us(begin), 0, 0};
+                return false;
+            }
         }
+        const auto encoded = timing ? Clock::now() : Clock::time_point{};
         style_.refresh();
         std::copy(style_.tokens().begin(), style_.tokens().end(), condition_.begin());
         std::copy(codes.begin(), codes.end(), condition_.begin() + mrt::style_levels);
         last_ = generate_frame(model_, condition_, args_, rng_);
+        const auto generated = timing ? Clock::now() : Clock::time_point{};
         mrt::ProfileRange profile("mrt.codec_decode");
-        return codec_.decode_frame(last_, result);
+        const bool ready = codec_.decode_frame(last_, result);
+        if (timing) *timing = {elapsed_us(begin, encoded), elapsed_us(encoded, generated), elapsed_us(generated)};
+        return ready;
     }
 
     bool flush_decoder(mrt::PCMFrame & result) {
@@ -592,6 +608,10 @@ public:
     }
 
 private:
+    static uint32_t elapsed_us(Clock::time_point begin, Clock::time_point end = Clock::now()) {
+        return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count());
+    }
+
     const Options & args_;
     StyleControl & style_;
     mrt::Conditioning condition_;
@@ -672,7 +692,7 @@ void stream_file(AccompanimentStream & stream, const std::vector<float> & input,
     std::cerr << frames << " streaming frames in " << elapsed << " s after model load\n";
 }
 
-void stream_pipe(AccompanimentStream & stream, size_t lead) {
+void stream_pipe(AccompanimentStream & stream, size_t lead, bool timed) {
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) < 0 || _setmode(_fileno(stdout), _O_BINARY) < 0) {
         throw std::runtime_error("could not configure binary audio pipes");
@@ -681,6 +701,7 @@ void stream_pipe(AccompanimentStream & stream, size_t lead) {
     constexpr size_t values = mrt::PCMFrame{}.size();
     std::deque<mrt::PCMFrame> queue;
     std::array<uint8_t, values * 2> bytes{};
+    StreamTiming previous{};
     size_t tick = 0;
     while (std::cin.read(reinterpret_cast<char *>(bytes.data()), bytes.size()) || std::cin.gcount()) {
         const size_t n = std::cin.gcount();
@@ -700,11 +721,21 @@ void stream_pipe(AccompanimentStream & stream, size_t lead) {
             }
             queue.pop_front();
         }
-        std::cout.write(reinterpret_cast<const char *>(bytes.data()), n).flush();
+        std::cout.write(reinterpret_cast<const char *>(bytes.data()), n);
+        if (timed) {
+            // PCM is intentionally sent before computing this input tick. Its timing rides on the next reply.
+            std::array<uint8_t, 12> trailer{};
+            for (size_t i = 0; i < previous.size(); ++i) {
+                for (size_t byte = 0; byte < 4; ++byte)
+                    trailer[4 * i + byte] = (previous[i] >> (8 * byte)) & 255;
+            }
+            std::cout.write(reinterpret_cast<const char *>(trailer.data()), trailer.size());
+        }
+        std::cout.flush();
         if (!std::cout) throw std::runtime_error("could not write stereo s16le output");
         // The model anticipates eight frames. Deliver the queued output for
         // input frame tick + lead before computing future accompaniment.
-        if (stream.push(input, pcm)) queue.push_back(pcm);
+        if (stream.push(input, pcm, timed ? &previous : nullptr)) queue.push_back(pcm);
         ++tick;
     }
     if (!std::cin.eof()) throw std::runtime_error("could not read stereo s16le input");
@@ -720,6 +751,7 @@ void run_stream(const char * model_path, const char * codec_path, const char * i
     if (args.stream_lead > max_stream_lead || (!pipe && args.stream_lead != 0)) {
         throw std::runtime_error("--stream-lead must be between 0 and 5 and requires streaming pipes");
     }
+    if (!pipe && args.stream_timing) throw std::runtime_error("--stream-timing requires streaming pipes");
     if (!pipe && std::filesystem::exists(output_path)) {
         throw std::runtime_error("WAV output already exists");
     }
@@ -727,7 +759,7 @@ void run_stream(const char * model_path, const char * codec_path, const char * i
     StyleControl style(args);
     AccompanimentStream stream(model_path, codec_path, args, style);
     if (pipe) {
-        stream_pipe(stream, args.stream_lead);
+        stream_pipe(stream, args.stream_lead, args.stream_timing);
     } else {
         stream_file(stream, mrt::read_wav_48k(input_path), output_path, args);
     }

@@ -1,7 +1,7 @@
 """Loopback browser bridge for native MRT3 rendering and streaming."""
 
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 import json
 import logging
 import os
@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import struct
 from tempfile import TemporaryDirectory
+from time import perf_counter_ns
 from urllib.parse import unquote
 import wave
 
@@ -24,6 +25,8 @@ ROLES = ("bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "b
 FRAME_BYTES = 1920 * 2 * 2
 STREAM_LEAD = 5
 SEQUENCE = struct.Struct("<I")
+SERVER_TIMING = struct.Struct("<II")
+ENGINE_TIMING_BYTES = 12
 MAX_FRAMES = 48000 * 60 * 10
 MAX_WAV_BYTES = 44 + MAX_FRAMES * 4
 ACTIVE = web.AppKey("active", set)
@@ -114,10 +117,46 @@ def engine_args(config, weights, mode="--stream", source="-", output="-"):
     return args, len(prompts) == 2
 
 
-async def exchange(process, pcm):
+async def exchange(process, pcm, timing=False):
     process.stdin.write(pcm)
     await process.stdin.drain()
-    return await process.stdout.readexactly(FRAME_BYTES)
+    return await process.stdout.readexactly(FRAME_BYTES + (ENGINE_TIMING_BYTES if timing else 0))
+
+
+@asynccontextmanager
+async def stream_messages(ws, timing):
+    if not timing:
+        yield ((message, 0) async for message in ws)
+        return
+
+    # Read independently so time waiting for the previous inference is attributed to the server queue.
+    queue = asyncio.Queue(maxsize=16)
+
+    async def receive():
+        try:
+            async for message in ws:
+                await queue.put((message, perf_counter_ns()))
+        except Exception as error:
+            await queue.put((error, 0))
+        else:
+            await queue.put((None, 0))
+
+    async def messages():
+        while True:
+            message, stamp = await queue.get()
+            if message is None:
+                return
+            if isinstance(message, Exception):
+                raise message
+            yield message, stamp
+
+    reader = asyncio.create_task(receive())
+    try:
+        yield messages()
+    finally:
+        reader.cancel()
+        with suppress(asyncio.CancelledError):
+            await reader
 
 
 async def stop_engine(process):
@@ -168,8 +207,11 @@ async def stream_session(request):
                     write_live_style(live_style, revision, config["styles"])
                     args.extend(("--musiccoca", MUSICCOCA, "--live-style", str(live_style)))
                 lead = STREAM_LEAD if config.get("earlyOutput") is True else 0
+                timing = config.get("timing") is True
                 if lead:
                     args.extend(("--stream-lead", str(lead)))
+                if timing:
+                    args.append("--stream-timing")
                 await ws.send_json({"type": "loading"})
                 process = await asyncio.create_subprocess_exec(
                     *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
@@ -177,30 +219,36 @@ async def stream_session(request):
                 try:
                     async with asyncio.timeout(45):
                         for _ in range(16):
-                            await exchange(process, bytes(FRAME_BYTES))
-                    await ws.send_json({"type": "ready", "outputLead": lead, "liveStyles": live_style is not None})
+                            await exchange(process, bytes(FRAME_BYTES), timing)
+                    await ws.send_json({"type": "ready", "outputLead": lead, "liveStyles": live_style is not None,
+                                        "timing": timing})
                     expected = 0
-                    async for message in ws:
-                        if message.type == WSMsgType.TEXT:
-                            control = message.json()
-                            if not isinstance(control, dict):
-                                raise ValueError("Unexpected style control.")
-                            if live_style and control.get("type") == "style":
-                                revision += 1
-                                write_live_style(live_style, revision, control.get("styles"))
-                            elif has_blend and control.get("type") == "mix":
-                                write_weights(weights, blend(control.get("value")))
-                            else:
-                                raise ValueError("Unexpected style control.")
-                        elif message.type == WSMsgType.BINARY:
-                            packet = message.data
-                            header = SEQUENCE.pack(expected)
-                            if len(packet) != FRAME_BYTES + SEQUENCE.size or not packet.startswith(header):
-                                raise ValueError("Expected an ordered 40 ms stereo PCM packet.")
-                            async with asyncio.timeout(2):
-                                pcm = await exchange(process, packet[SEQUENCE.size:])
-                            await ws.send_bytes(header + pcm)
-                            expected = (expected + 1) % (1 << 32)
+                    async with stream_messages(ws, timing) as messages:
+                        async for message, arrived in messages:
+                            if message.type == WSMsgType.TEXT:
+                                control = message.json()
+                                if not isinstance(control, dict):
+                                    raise ValueError("Unexpected style control.")
+                                if live_style and control.get("type") == "style":
+                                    revision += 1
+                                    write_live_style(live_style, revision, control.get("styles"))
+                                elif has_blend and control.get("type") == "mix":
+                                    write_weights(weights, blend(control.get("value")))
+                                else:
+                                    raise ValueError("Unexpected style control.")
+                            elif message.type == WSMsgType.BINARY:
+                                packet = message.data
+                                header = SEQUENCE.pack(expected)
+                                if len(packet) != FRAME_BYTES + SEQUENCE.size or not packet.startswith(header):
+                                    raise ValueError("Expected an ordered 40 ms stereo PCM packet.")
+                                started = perf_counter_ns() if timing else 0
+                                async with asyncio.timeout(2):
+                                    pcm = await exchange(process, packet[SEQUENCE.size:], timing)
+                                if timing:
+                                    elapsed = (perf_counter_ns() - started) // 1000
+                                    header += SERVER_TIMING.pack((started - arrived) // 1000, elapsed)
+                                await ws.send_bytes(header + pcm)
+                                expected = (expected + 1) % (1 << 32)
                 finally:
                     await stop_engine(process)
             except (ValueError, TypeError) as error:
