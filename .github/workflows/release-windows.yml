@@ -45,23 +45,26 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $deps = Join-Path $env:RUNNER_TEMP 'mrt-deps'
+          # The nested Vulkan shader project can exceed MSBuild's path limit.
+          $build = Join-Path $env:RUNNER_TEMP 'mrt-build'
           ./ci/windows-dependencies.ps1 -Directory $deps
-          cmake -S . -B build-dist -G 'Visual Studio 17 2022' -A x64 -T 'cuda=12.8' `
+          cmake -S . -B $build -G 'Visual Studio 17 2022' -A x64 -T 'cuda=12.8' `
             -DMRT_CUDA=ON -DMRT_VULKAN=ON -DMRT_BUILD_TESTS=ON -DMRT_MUSICCOCA=ON `
             -DGGML_CUDA_GRAPHS=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON `
             "-DMRT_LITERT_INCLUDE_DIR=$deps/litert" "-DMRT_LITERT_LIBRARY=$deps/LiteRt.lib" `
             "-DMRT_SENTENCEPIECE_INCLUDE_DIR=$deps/sentencepiece/src" `
             "-DMRT_SENTENCEPIECE_LIBRARY=$deps/sentencepiece-build/src/Release/sentencepiece.lib"
-          cmake --build build-dist --config Release --parallel 4
-          Copy-Item -LiteralPath "$deps/libLiteRt.dll" -Destination build-dist/bin/Release
-          ctest --test-dir build-dist -C Release --output-on-failure
+          cmake --build $build --config Release --parallel 4
+          Copy-Item -LiteralPath "$deps/libLiteRt.dll" -Destination "$build/bin/Release"
+          ctest --test-dir $build -C Release --output-on-failure
       - name: Stage split packages and standalone archive
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $deps = Join-Path $env:RUNNER_TEMP 'mrt-deps'
-          $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v' + (& ./build-dist/bin/Release/darius-server.exe --version) }
-          ./ci/package-windows.ps1 -Version $tag -BuildDirectory build-dist -LiteRtDll "$deps/libLiteRt.dll" `
+          $build = Join-Path $env:RUNNER_TEMP 'mrt-build'
+          $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v' + (& "$build/bin/Release/darius-server.exe" --version) }
+          ./ci/package-windows.ps1 -Version $tag -BuildDirectory $build -LiteRtDll "$deps/libLiteRt.dll" `
             -LiteRtLicense "$deps/litert/LICENSE" -SentencePieceLicense "$deps/sentencepiece/LICENSE" `
             -Development:(!$env:RELEASE_TAG)
       - uses: actions/upload-artifact@v4

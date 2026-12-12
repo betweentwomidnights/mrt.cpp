@@ -1,0 +1,52 @@
+name: Darius Linux packages
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform }} Vulkan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG || github.ref }}
+          submodules: recursive
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential cmake ninja-build glslc spirv-headers libvulkan-dev libicu-dev patchelf
+          if [ "$PLATFORM" = linux-arm64 ]; then
+            sudo apt-get install -y gcc-14 g++-14
+            printf '%s\n' CC=gcc-14 CXX=g++-14 >> "$GITHUB_ENV"
+          fi
+      - name: Build, stage, and verify packages
+        run: |
+          release=()
+          if [ -n "$RELEASE_TAG" ]; then release+=(--tag "$RELEASE_TAG"); fi
+          python3 ci/package-linux.py --build-dir "$RUNNER_TEMP/mrt-build" --output-dir dist-linux "${release[@]}"
+          (cd dist-linux && sha256sum -c "SHA256SUMS-$PLATFORM")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darius-${{ matrix.platform }}
+          path: |
+            dist-linux/*.zip
+            dist-linux/SHA256SUMS-*
+          if-no-files-found: error

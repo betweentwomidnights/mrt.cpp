@@ -24,9 +24,9 @@ if (!$Development -and !(Test-Path -LiteralPath (Join-Path $root 'LICENSE'))) {
     throw 'The gary4local packaging contract requires the project LICENSE'
 }
 foreach ($option in @('GGML_BACKEND_DL','GGML_CPU_ALL_VARIANTS','MRT_CUDA','MRT_VULKAN','MRT_MUSICCOCA')) {
-    if ($cache -notmatch "^${option}:BOOL=ON$") { throw "$option must be ON for the split runtime packages" }
+    if (!($cache -match "^${option}:BOOL=ON$")) { throw "$option must be ON for the split runtime packages" }
 }
-if ($cache -notmatch '^GGML_NATIVE:BOOL=OFF$') { throw 'GGML_NATIVE must be OFF for packaging' }
+if (!($cache -match '^GGML_NATIVE:BOOL=OFF$')) { throw 'GGML_NATIVE must be OFF for packaging' }
 if (!$Development -and ($cache -match '^CMAKE_CUDA_ARCHITECTURES:(STRING|UNINITIALIZED)=.+$')) {
     throw 'Release CUDA packages must use GGML portable architecture defaults'
 }
