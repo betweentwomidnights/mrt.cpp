@@ -57,14 +57,13 @@ jobs:
             "-DMRT_SENTENCEPIECE_INCLUDE_DIR=$deps/sentencepiece/src" `
             "-DMRT_SENTENCEPIECE_LIBRARY=$deps/sentencepiece-build/src/Release/sentencepiece.lib"
           cmake --build $build --config Release --parallel 4
-          Copy-Item -LiteralPath "$deps/libLiteRt.dll" -Destination "$build/bin/Release"
-          ctest --test-dir $build -C Release --output-on-failure
       - name: Stage split packages and standalone archive
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $deps = Join-Path $env:RUNNER_TEMP 'mrt-deps'
           $build = Join-Path $env:RUNNER_TEMP 'mrt-build'
+          Copy-Item -LiteralPath "$deps/libLiteRt.dll" -Destination "$build/bin/Release"
           $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v' + (& "$build/bin/Release/darius-server.exe" --version) }
           ./ci/package-windows.ps1 -Version $tag -BuildDirectory $build -LiteRtDll "$deps/libLiteRt.dll" `
             -LiteRtLicense "$deps/litert/LICENSE" -SentencePieceLicense "$deps/sentencepiece/LICENSE" `

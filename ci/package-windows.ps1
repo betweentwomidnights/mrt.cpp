@@ -23,13 +23,21 @@ if (!$Development -and $dirty) { throw 'Release packages require a clean source 
 if (!$Development -and !(Test-Path -LiteralPath (Join-Path $root 'LICENSE'))) {
     throw 'The gary4local packaging contract requires the project LICENSE'
 }
-foreach ($option in @('GGML_BACKEND_DL','GGML_CPU_ALL_VARIANTS','MRT_CUDA','MRT_VULKAN','MRT_MUSICCOCA')) {
+foreach ($option in @('GGML_BACKEND_DL','GGML_CPU_ALL_VARIANTS','MRT_CUDA','MRT_VULKAN','MRT_MUSICCOCA','MRT_BUILD_TESTS')) {
     if (!($cache -match "^${option}:BOOL=ON$")) { throw "$option must be ON for the split runtime packages" }
 }
 if (!($cache -match '^GGML_NATIVE:BOOL=OFF$')) { throw 'GGML_NATIVE must be OFF for packaging' }
 if (!$Development -and ($cache -match '^CMAKE_CUDA_ARCHITECTURES:(STRING|UNINITIALIZED)=.+$')) {
     throw 'Release CUDA packages must use GGML portable architecture defaults'
 }
+
+$ctest = ($cache | Select-String '^CMAKE_CTEST_COMMAND:INTERNAL=(.+)$').Matches.Groups[1].Value
+$runtimeLiteRt = Join-Path $bin 'libLiteRt.dll'
+if ((Resolve-Path -LiteralPath $LiteRtDll).Path -ne $runtimeLiteRt) {
+    Copy-Item -LiteralPath $LiteRtDll -Destination $runtimeLiteRt
+}
+& $ctest --test-dir $build -C Release --output-on-failure --no-tests=error
+if ($LASTEXITCODE -ne 0) { throw 'The runtime contract tests failed' }
 
 $instance = ($cache | Select-String '^CMAKE_GENERATOR_INSTANCE:INTERNAL=(.+)$').Matches.Groups[1].Value
 $redistVersion = (Get-Content -Raw -LiteralPath (Join-Path $instance 'VC/Auxiliary/Build/Microsoft.VCRedistVersion.default.txt')).Trim()
@@ -69,7 +77,7 @@ if ($props.service -ne 'darius' -or !$props.devices.Count -or @($props.devices |
 $buildInfo = [ordered]@{
     service = 'darius'; version = $Version; commit = (git -C $root rev-parse HEAD)
     ggml_commit = (git -C (Join-Path $root 'ggml') rev-parse HEAD); dirty = ($dirty -or $Development.IsPresent)
-    platform = 'windows-x64'; backends = @('cuda','vulkan'); vc_redist = $redistVersion
+    platform = 'windows-x64'; backends = @('cuda','vulkan'); vc_redist = $redistVersion; tests_run = $true
     built_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
 }
 $buildInfo | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $core 'BUILD-INFO.json') -Encoding utf8

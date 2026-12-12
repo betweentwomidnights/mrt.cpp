@@ -128,7 +128,7 @@ def main():
         f'-DMRT_LITERT_INCLUDE_DIR={lite}', f'-DMRT_LITERT_LIBRARY={litert}',
         f'-DMRT_SENTENCEPIECE_INCLUDE_DIR={spm / "src"}', f'-DMRT_SENTENCEPIECE_LIBRARY={static_spm}')
     run('cmake', '--build', build, '--parallel', jobs)
-    run('ctest', '--test-dir', build, '--output-on-failure')
+    run('ctest', '--test-dir', build, '--output-on-failure', '--no-tests=error')
     version = 'v' + output(binary / 'darius-server', '--version')
     if args.tag and version != args.tag:
         raise RuntimeError(f'tag {args.tag} does not match runtime {version}')
@@ -166,7 +166,7 @@ def main():
             'service': 'darius', 'version': version, 'platform': platform_name,
             'commit': output('git', '-C', ROOT, 'rev-parse', 'HEAD'),
             'ggml_commit': output('git', '-C', ROOT / 'ggml', 'rev-parse', 'HEAD'),
-            'dirty': dirty or not args.tag, 'backends': ['vulkan'],
+            'dirty': dirty or not args.tag, 'backends': ['vulkan'], 'tests_run': True,
             'built_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         }
         (core / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
