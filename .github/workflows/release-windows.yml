@@ -1,0 +1,73 @@
+name: Darius Windows packages
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      CUDA_VERSION: 12.8.1
+      VULKAN_VERSION: 1.4.350.0
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG || github.ref }}
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: Jimver/cuda-toolkit@v0.2.30
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Join-Path $env:RUNNER_TEMP 'vulkansdk.exe'
+          curl.exe -fsSL -o $setup "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK download failed' }
+          $run = Start-Process -FilePath $setup -WindowStyle Hidden -Wait -PassThru -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install'
+          if ($run.ExitCode -ne 0) { throw "Vulkan SDK installer failed with $($run.ExitCode)" }
+          $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk\Bin" >> $env:GITHUB_PATH
+      - name: Build MusicCoCa dependencies and native runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $deps = Join-Path $env:RUNNER_TEMP 'mrt-deps'
+          ./ci/windows-dependencies.ps1 -Directory $deps
+          cmake -S . -B build-dist -G 'Visual Studio 17 2022' -A x64 -T 'cuda=12.8' `
+            -DMRT_CUDA=ON -DMRT_VULKAN=ON -DMRT_BUILD_TESTS=ON -DMRT_MUSICCOCA=ON `
+            -DGGML_CUDA_GRAPHS=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON `
+            "-DMRT_LITERT_INCLUDE_DIR=$deps/litert" "-DMRT_LITERT_LIBRARY=$deps/LiteRt.lib" `
+            "-DMRT_SENTENCEPIECE_INCLUDE_DIR=$deps/sentencepiece/src" `
+            "-DMRT_SENTENCEPIECE_LIBRARY=$deps/sentencepiece-build/src/Release/sentencepiece.lib"
+          cmake --build build-dist --config Release --parallel 4
+          Copy-Item -LiteralPath "$deps/libLiteRt.dll" -Destination build-dist/bin/Release
+          ctest --test-dir build-dist -C Release --output-on-failure
+      - name: Stage split packages and standalone archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = Join-Path $env:RUNNER_TEMP 'mrt-deps'
+          $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v' + (& ./build-dist/bin/Release/darius-server.exe --version) }
+          ./ci/package-windows.ps1 -Version $tag -BuildDirectory build-dist -LiteRtDll "$deps/libLiteRt.dll" `
+            -LiteRtLicense "$deps/litert/LICENSE" -SentencePieceLicense "$deps/sentencepiece/LICENSE" `
+            -Development:(!$env:RELEASE_TAG)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darius-windows-x64
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error

@@ -1,4 +1,5 @@
 /build*/
+/dist/
 /.work/
 /models/
 __pycache__/

@@ -1,0 +1,101 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Version,
+    [Parameter(Mandatory)][string]$BuildDirectory,
+    [Parameter(Mandatory)][string]$LiteRtDll,
+    [Parameter(Mandatory)][string]$LiteRtLicense,
+    [Parameter(Mandatory)][string]$SentencePieceLicense,
+    [string]$OutputDirectory = 'dist',
+    [switch]$Development
+)
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$root = Split-Path -Parent $PSScriptRoot
+$build = (Resolve-Path -LiteralPath $BuildDirectory).Path
+$out = [IO.Path]::GetFullPath($OutputDirectory)
+$bin = Join-Path $build 'bin/Release'
+$cache = Get-Content -LiteralPath (Join-Path $build 'CMakeCache.txt')
+if ($Version -notmatch '^v\d+\.\d+\.\d+$') { throw 'Version must look like v0.1.0' }
+$tag = $Version.Substring(1)
+$dirty = [bool](git -C $root status --porcelain)
+if (!$Development -and $dirty) { throw 'Release packages require a clean source tree' }
+if (!$Development -and !(Test-Path -LiteralPath (Join-Path $root 'LICENSE'))) {
+    throw 'The gary4local packaging contract requires the project LICENSE'
+}
+foreach ($option in @('GGML_BACKEND_DL','GGML_CPU_ALL_VARIANTS','MRT_CUDA','MRT_VULKAN','MRT_MUSICCOCA')) {
+    if ($cache -notmatch "^${option}:BOOL=ON$") { throw "$option must be ON for the split runtime packages" }
+}
+if ($cache -notmatch '^GGML_NATIVE:BOOL=OFF$') { throw 'GGML_NATIVE must be OFF for packaging' }
+if (!$Development -and ($cache -match '^CMAKE_CUDA_ARCHITECTURES:(STRING|UNINITIALIZED)=.+$')) {
+    throw 'Release CUDA packages must use GGML portable architecture defaults'
+}
+
+$instance = ($cache | Select-String '^CMAKE_GENERATOR_INSTANCE:INTERNAL=(.+)$').Matches.Groups[1].Value
+$redistVersion = (Get-Content -Raw -LiteralPath (Join-Path $instance 'VC/Auxiliary/Build/Microsoft.VCRedistVersion.default.txt')).Trim()
+$redist = Join-Path $instance "VC/Redist/MSVC/$redistVersion/x64"
+$assets = @('darius-server.exe','mrt-generate.exe','mrt-musiccoca.exe','mrt-runtime.dll','ggml.dll','ggml-base.dll')
+$cpu = Get-ChildItem -LiteralPath $bin -Filter 'ggml-cpu-*.dll'
+if (@($cpu).Count -lt 2) { throw 'The core package must include portable CPU variants' }
+$serverFiles = $assets | ForEach-Object { Get-Item -LiteralPath (Join-Path $bin $_) }
+$runtime = foreach ($dll in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','vcruntime140_threads.dll','vcomp140.dll')) {
+    $path = Get-ChildItem -LiteralPath $redist -Recurse -Filter $dll | Select-Object -First 1
+    if (!$path) { throw "The Visual C++ redistributable is missing $dll" }
+    $path
+}
+
+New-Item -ItemType Directory -Force $out | Out-Null
+$stage = Join-Path $out ([guid]::NewGuid().ToString('N'))
+$core = Join-Path $stage 'core'
+New-Item -ItemType Directory -Force $core | Out-Null
+foreach ($file in @($serverFiles) + @($cpu) + @($runtime)) { Copy-Item -LiteralPath $file.FullName -Destination $core }
+Copy-Item -LiteralPath $LiteRtDll -Destination (Join-Path $core 'libLiteRt.dll')
+Copy-Item -LiteralPath (Join-Path $root 'include/mrt/c_api_v1.h') -Destination $core
+Copy-Item -LiteralPath (Join-Path $root 'ggml/LICENSE') -Destination (Join-Path $core 'LICENSE-ggml.txt')
+Copy-Item -LiteralPath (Join-Path $root 'docs/C_ABI_V1.md'),(Join-Path $root 'THIRD_PARTY_NOTICES.md') -Destination $core
+Copy-Item -LiteralPath (Join-Path $root 'vendor/sa3.LICENSE') -Destination (Join-Path $core 'LICENSE-sa3.txt')
+Copy-Item -LiteralPath (Join-Path $root 'vendor/cpp-httplib/LICENSE') -Destination (Join-Path $core 'LICENSE-cpp-httplib.txt')
+Copy-Item -LiteralPath (Join-Path $root 'vendor/yyjson/LICENSE') -Destination (Join-Path $core 'LICENSE-yyjson.txt')
+Copy-Item -LiteralPath $LiteRtLicense -Destination (Join-Path $core 'LICENSE-LiteRT.txt')
+Copy-Item -LiteralPath $SentencePieceLicense -Destination (Join-Path $core 'LICENSE-SentencePiece.txt')
+if (Test-Path -LiteralPath (Join-Path $root 'LICENSE')) { Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $core }
+
+$probe = Join-Path $core 'darius-server.exe'
+if ((& $probe --version).Trim() -ne $tag) { throw 'The built runtime version does not match the requested tag' }
+$props = & $probe --props | ConvertFrom-Json
+if ($props.service -ne 'darius' -or !$props.devices.Count -or @($props.devices | Where-Object backend -NE 'CPU').Count) {
+    throw 'Core-only package must discover CPU and no GPU backends'
+}
+$buildInfo = [ordered]@{
+    service = 'darius'; version = $Version; commit = (git -C $root rev-parse HEAD)
+    ggml_commit = (git -C (Join-Path $root 'ggml') rev-parse HEAD); dirty = ($dirty -or $Development.IsPresent)
+    platform = 'windows-x64'; backends = @('cuda','vulkan'); vc_redist = $redistVersion
+    built_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+$buildInfo | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $core 'BUILD-INFO.json') -Encoding utf8
+
+$prefix = if ($Development) { "darius-$Version-windows-x64-dev" } else { "darius-$Version-windows-x64" }
+$files = @()
+foreach ($name in @('core','cuda','vulkan','standalone')) {
+    $archive = Join-Path $out "$prefix-$name.zip"
+    if (Test-Path -LiteralPath $archive) { throw "Archive already exists at $archive" }
+    $source = if ($name -eq 'core') { $core } elseif ($name -eq 'standalone') {
+        $all = Join-Path $stage 'standalone'
+        Copy-Item -LiteralPath $core -Destination $all -Recurse
+        Copy-Item -LiteralPath (Join-Path $bin 'ggml-cuda.dll'),(Join-Path $bin 'ggml-vulkan.dll') -Destination $all
+        foreach ($dll in @('cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
+            Copy-Item -LiteralPath (Join-Path $env:CUDA_PATH "bin/$dll") -Destination $all
+        }
+        Copy-Item -LiteralPath (Join-Path $env:CUDA_PATH 'EULA.txt') -Destination (Join-Path $all 'NVIDIA-CUDA-EULA.txt')
+        $all
+    } else {
+        $backend = Join-Path $stage $name
+        New-Item -ItemType Directory $backend | Out-Null
+        Copy-Item -LiteralPath (Join-Path $bin "ggml-$name.dll") -Destination $backend
+        $backend
+    }
+    [IO.Compression.ZipFile]::CreateFromDirectory($source, $archive)
+    $files += $archive
+}
+$checksums = $files | ForEach-Object { "$((Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($_))" }
+[IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), (($checksums -join "`n") + "`n"))
