@@ -69,6 +69,25 @@ def write_weights(path, mix):
     temporary.replace(path)
 
 
+def write_live_style(path, revision, styles):
+    if not isinstance(styles, list) or len(styles) > 4:
+        raise ValueError("Use up to four live style prompts.")
+    rows = []
+    for entry in styles:
+        if not isinstance(entry, dict):
+            raise ValueError("Each live style needs text and a weight.")
+        text = entry.get("text")
+        if not isinstance(text, str) or len(text) > 280 or "\0" in text:
+            raise ValueError("Use style text of up to 280 characters.")
+        weight = blend(entry.get("weight"))
+        text = " ".join(text.split())
+        if text and weight:
+            rows.append(f"{weight:.6f}\t{text}\n")
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(f"{revision}\n" + "".join(rows), encoding="utf-8")
+    temporary.replace(path)
+
+
 def engine_args(config, weights, mode="--stream", source="-", output="-"):
     if not isinstance(config, dict) or config.get("type") != "start":
         raise ValueError("Start the session before sending audio.")
@@ -141,6 +160,13 @@ async def stream_session(request):
                     config = await ws.receive_json()
                 weights = Path(scratch) / "weights.txt"
                 args, has_blend = engine_args(config, weights)
+                live_style = Path(scratch) / "style.txt" if "styles" in config else None
+                revision = 1
+                if live_style:
+                    if config["prompts"]:
+                        raise ValueError("Choose either live style lanes or legacy prompts.")
+                    write_live_style(live_style, revision, config["styles"])
+                    args.extend(("--musiccoca", MUSICCOCA, "--live-style", str(live_style)))
                 lead = STREAM_LEAD if config.get("earlyOutput") is True else 0
                 if lead:
                     args.extend(("--stream-lead", str(lead)))
@@ -152,14 +178,20 @@ async def stream_session(request):
                     async with asyncio.timeout(45):
                         for _ in range(16):
                             await exchange(process, bytes(FRAME_BYTES))
-                    await ws.send_json({"type": "ready", "outputLead": lead})
+                    await ws.send_json({"type": "ready", "outputLead": lead, "liveStyles": live_style is not None})
                     expected = 0
                     async for message in ws:
                         if message.type == WSMsgType.TEXT:
                             control = message.json()
-                            if not has_blend or not isinstance(control, dict) or control.get("type") != "mix":
+                            if not isinstance(control, dict):
                                 raise ValueError("Unexpected style control.")
-                            write_weights(weights, blend(control.get("value")))
+                            if live_style and control.get("type") == "style":
+                                revision += 1
+                                write_live_style(live_style, revision, control.get("styles"))
+                            elif has_blend and control.get("type") == "mix":
+                                write_weights(weights, blend(control.get("value")))
+                            else:
+                                raise ValueError("Unexpected style control.")
                         elif message.type == WSMsgType.BINARY:
                             packet = message.data
                             header = SEQUENCE.pack(expected)

@@ -6,6 +6,7 @@
 #include "wav.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -14,11 +15,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -62,6 +66,7 @@ void usage(std::ostream & out) {
         << "  --prompt TEXT        Text style prompt (repeat to blend)\n"
         << "  --style-audio WAV    Audio style reference (repeat to blend)\n"
         << "  --style-weights FILE One row of weights in prompt order, reloadable in stream mode\n"
+        << "  --live-style FILE   Stream mode: revision and weighted text prompts, reloaded in the background\n"
         << "  --no-style-mapper    Keep the raw text embedding for style quantization\n"
 #endif
         << "  --raw-timing         WAV mode: retain the model's 320 ms advance\n";
@@ -80,6 +85,7 @@ struct Options {
     std::string style_path;
     std::vector<StylePrompt> prompts;
     std::string style_weights;
+    std::string live_style;
     std::string musiccoca;
     float temperature = 1.0f;
     int top_k = 30;
@@ -130,6 +136,7 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         else if (wav && flag == "--prompt") result.prompts.push_back({value, false});
         else if (wav && flag == "--style-audio") result.prompts.push_back({value, true});
         else if (wav && flag == "--style-weights") result.style_weights = value;
+        else if (stream && flag == "--live-style") result.live_style = value;
         else if (wav && flag == "--musiccoca") result.musiccoca = value;
         else if (wav && flag == "--role") {
             const auto role = std::find(roles.begin(), roles.end(), value);
@@ -154,7 +161,10 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
     if (!result.style_weights.empty() && result.prompts.empty()) {
         throw std::runtime_error("--style-weights requires --prompt or --style-audio");
     }
-    if (!result.prompts.empty()) {
+    if (!result.live_style.empty() && (!result.style_path.empty() || !result.prompts.empty())) {
+        throw std::runtime_error("--live-style requires its own prompt file");
+    }
+    if (!result.prompts.empty() || !result.live_style.empty()) {
 #ifndef MRT_HAS_MUSICCOCA
         throw std::runtime_error("native prompts require a build with MRT_MUSICCOCA=ON");
 #else
@@ -330,6 +340,85 @@ void run_tokens(const char * model_path, const char * frames_path, const Options
     report_generation(frame, seconds_since(start));
 }
 
+#ifdef MRT_HAS_MUSICCOCA
+class LiveStyle {
+public:
+    explicit LiveStyle(const Options & args) : path_(args.live_style), resources_(args.musiccoca), seed_(args.seed) {
+        tokens_.fill(-1);
+        load();
+        worker_ = std::thread([this] {
+            while (!done_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                if (done_) break;
+                try {
+                    load();
+                } catch (const std::exception & error) {
+                    std::cerr << "Could not update live MusicCoCa style: " << error.what() << '\n';
+                }
+            }
+        });
+    }
+
+    ~LiveStyle() {
+        done_ = true;
+        worker_.join();
+    }
+
+    mrt::StyleTokens tokens() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return tokens_;
+    }
+
+private:
+    void load() {
+        std::ifstream file(path_);
+        uint64_t revision;
+        if (!(file >> revision) || revision == last_revision_) return;
+        file.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        last_revision_ = revision;
+
+        std::vector<mrt::StyleEmbedding> embeddings;
+        std::vector<float> weights;
+        for (std::string row; std::getline(file, row);) {
+            const auto separator = row.find('\t');
+            if (separator == std::string::npos) throw std::runtime_error("Invalid live style row");
+            const auto weight = std::stof(row.substr(0, separator));
+            if (!std::isfinite(weight) || weight < 0 || weight > 1)
+                throw std::runtime_error("Invalid live style weight");
+            if (weight == 0) continue;
+            const auto prompt = row.substr(separator + 1);
+            if (!model_) model_ = std::make_unique<mrt::MusicCoCa>(resources_);
+            auto embedding = cache_.find(prompt);
+            if (embedding == cache_.end()) {
+                if (cache_.size() >= 32) cache_.clear();
+                embedding = cache_.emplace(prompt, model_->embed_text(prompt, seed_)).first;
+            }
+            embeddings.push_back(embedding->second);
+            weights.push_back(weight);
+        }
+
+        mrt::StyleTokens style;
+        style.fill(-1);
+        if (!embeddings.empty()) style = model_->blend(embeddings, weights);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            tokens_ = style;
+        }
+        std::cerr << "Live style revision " << revision << " active (" << weights.size() << " prompts)\n";
+    }
+
+    std::filesystem::path path_, resources_;
+    uint32_t seed_;
+    uint64_t last_revision_ = 0;
+    std::unique_ptr<mrt::MusicCoCa> model_;
+    std::unordered_map<std::string, mrt::StyleEmbedding> cache_;
+    mutable std::mutex mutex_;
+    mrt::StyleTokens tokens_{};
+    std::atomic<bool> done_{false};
+    std::thread worker_;
+};
+#endif
+
 class StyleControl {
 public:
     explicit StyleControl(const Options & args) {
@@ -343,6 +432,11 @@ public:
             tokens_ = parse_row<mrt::style_levels>(line, args.style_path);
         }
 #ifdef MRT_HAS_MUSICCOCA
+        if (!args.live_style.empty()) {
+            live_ = std::make_unique<LiveStyle>(args);
+            tokens_ = live_->tokens();
+            return;
+        }
         if (args.prompts.empty()) return;
         weights_path_ = args.style_weights;
         std::vector<float> weights(args.prompts.size(), 1.0f);
@@ -374,6 +468,10 @@ public:
 
     void refresh() {
 #ifdef MRT_HAS_MUSICCOCA
+        if (live_) {
+            tokens_ = live_->tokens();
+            return;
+        }
         if (!model_) return;
         if (!read_weights(next_weights_)) {
             if (!invalid_weights_) {
@@ -394,6 +492,7 @@ public:
 private:
     mrt::StyleTokens tokens_{};
 #ifdef MRT_HAS_MUSICCOCA
+    std::unique_ptr<LiveStyle> live_;
     std::filesystem::path weights_path_;
     std::vector<mrt::StyleEmbedding> embeddings_;
     std::vector<float> weights_, next_weights_;
