@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MrtJam VERSION 0.3.0 LANGUAGES C CXX)
+project(MrtJam VERSION 0.3.1 LANGUAGES C CXX)
 if(NOT WIN32)
   message(FATAL_ERROR "This MRT3 Jam build targets Windows")
 endif()

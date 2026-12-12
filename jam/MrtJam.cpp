@@ -208,10 +208,18 @@ void MrtJam::rollStyle(int row) {
   struct Suggestion { int category; int roles; const char* text; };
   // The dice cycles through instrumentation, mood, and genre for each row.
   static constexpr Suggestion pool[]{
+    {0, 1, "Bass guitar"}, {0, 1, "Upright bass"}, {0, 1, "Synth bass"},
     {0, 1, "Round electric bass with syncopated plucks"}, {0, 1, "Deep dub sub-bass"},
     {0, 1, "Warm upright jazz bass"}, {0, 1, "Rubbery analog synth bass"},
+    {0, 2, "Congas"}, {0, 2, "Tambourine"}, {0, 2, "Brush kit"},
     {0, 2, "Roomy acoustic kit with ghost snares"}, {0, 2, "Brushed snare and soft ride cymbal"},
     {0, 2, "Punchy drum machine with tight hats"}, {0, 2, "Hand percussion and shakers"},
+    {0, 4, "Saxophone"}, {0, 4, "Breathy tenor saxophone"}, {0, 4, "Alto saxophone solo"},
+    {0, 4, "Trumpet"}, {0, 4, "Muted trumpet solo"}, {0, 4, "Trombone"},
+    {0, 4, "Flute"}, {0, 4, "Clarinet"}, {0, 4, "Oboe"},
+    {0, 4, "Violin"}, {0, 4, "Pizzicato cello"}, {0, 4, "Harp"},
+    {0, 4, "Felt piano"}, {0, 4, "Hammond organ"}, {0, 4, "Vibraphone"},
+    {0, 4, "Fingerpicked nylon-string guitar"}, {0, 4, "Slide guitar"}, {0, 4, "Analog synth lead"},
     {0, 4, "Warm Rhodes chords"}, {0, 4, "Airy flute counter-melody"},
     {0, 4, "Soft analog pads"}, {0, 4, "Muted brass stabs"},
     {1, 7, "Dreamy and spacious with a soft touch"}, {1, 7, "Dark, driving, and syncopated"},
