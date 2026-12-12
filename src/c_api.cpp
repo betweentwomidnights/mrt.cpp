@@ -1,5 +1,6 @@
 #include "mrt/c_api_v1.h"
 
+#include "cli.h"
 #include "musiccoca.h"
 #include "offline.h"
 #include "spectrostream.h"
@@ -114,8 +115,8 @@ mrt_status_v1 MRT_CALL context_create(const mrt_context_config_v1 * config, mrt_
         context->settings.codec_path = config->codec_path;
         context->settings.backend = config->backend;
         context->settings.threads = static_cast<int>(config->threads);
-        if (context->settings.backend != "cpu" && context->settings.backend != "cuda" && context->settings.backend != "vulkan") {
-            throw std::invalid_argument("backend must be cpu, cuda or vulkan");
+        if (mrt::backend_device_name(context->settings.backend).empty()) {
+            throw std::invalid_argument("backend must be cpu, cuda, vulkan, or an exact CUDA/Vulkan device name");
         }
         if (config->musiccoca_directory) context->musiccoca_directory = config->musiccoca_directory;
         *out = context.release();

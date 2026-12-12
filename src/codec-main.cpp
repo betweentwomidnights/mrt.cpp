@@ -124,7 +124,7 @@ int main(int argc, char ** argv) {
             else if (flag == "--levels") levels = mrt::number<int>(value);
             else throw std::runtime_error("unknown option: " + flag);
         }
-        if ((backend != "cpu" && backend != "cuda" && backend != "vulkan") || threads < 1 ||
+        if (mrt::backend_device_name(backend).empty() || threads < 1 ||
             levels < 1 || levels > mrt::codec_max_levels) {
             throw std::runtime_error("invalid backend, thread count or RVQ level count");
         }

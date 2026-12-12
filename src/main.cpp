@@ -159,8 +159,8 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
             throw std::runtime_error("unknown option: " + flag);
         }
     }
-    if (result.backend != "cpu" && result.backend != "cuda" && result.backend != "vulkan") {
-        throw std::runtime_error("backend must be cpu, cuda or vulkan");
+    if (mrt::backend_device_name(result.backend).empty()) {
+        throw std::runtime_error("backend must be cpu, cuda, vulkan, or an exact CUDA/Vulkan device name");
     }
     if (result.threads < 1 || !std::isfinite(result.temperature) || result.temperature < 0
         || result.top_k < 1 || result.top_k > mrt::codebook_size) {

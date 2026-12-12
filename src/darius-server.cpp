@@ -125,6 +125,7 @@ std::string props() {
         auto *item = yyjson_mut_obj(doc.get());
         yyjson_mut_arr_append(devices, item);
         yyjson_mut_obj_add_str(doc.get(), item, "backend", ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)));
+        yyjson_mut_obj_add_str(doc.get(), item, "name", p.name);
         yyjson_mut_obj_add_str(doc.get(), item, "description", p.description);
         yyjson_mut_obj_add_str(doc.get(), item, "type", p.type == GGML_BACKEND_DEVICE_TYPE_CPU ? "CPU" : "GPU");
         yyjson_mut_obj_add_uint(doc.get(), item, "memory_total_bytes", p.memory_total);

@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "cli.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -7,10 +8,24 @@
 
 namespace mrt {
 
+std::string_view backend_device_name(std::string_view name) {
+    if (name == "cpu") return "CPU";
+    if (name == "cuda") return "CUDA0";
+    if (name == "vulkan") return "Vulkan0";
+    const auto length = name.find_first_of("0123456789");
+    if (length == std::string_view::npos) return {};
+    const auto prefix = name.substr(0, length);
+    if ((prefix == "CUDA" || prefix == "Vulkan") && name.find_first_not_of("0123456789", length) == std::string_view::npos) {
+        return name;
+    }
+    return {};
+}
+
 Backend open_backend(const std::string & name, int threads) {
+    const auto device_name = std::string(backend_device_name(name));
+    if (device_name.empty()) throw std::invalid_argument("invalid GGML backend: " + name);
     ggml_backend_load_all();
-    const char * device_name = name == "cpu" ? "CPU" : name == "vulkan" ? "Vulkan0" : "CUDA0";
-    Backend backend(ggml_backend_init_by_name(device_name, nullptr), ggml_backend_free);
+    Backend backend(ggml_backend_init_by_name(device_name.c_str(), nullptr), ggml_backend_free);
     if (!backend) {
         throw std::runtime_error("GGML backend unavailable: " + name);
     }

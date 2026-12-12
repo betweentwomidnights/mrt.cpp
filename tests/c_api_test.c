@@ -31,6 +31,9 @@ int main(void) {
     CHECK(api->context_create(&config, &context, &error) == MRT_INVALID_ARGUMENT && !context);
     config.model_path = "not-loaded.gguf";
     config.codec_path = "not-loaded-codec.gguf";
+    config.backend = "CUDA-1";
+    CHECK(api->context_create(&config, &context, &error) == MRT_INVALID_ARGUMENT && !context);
+    config.backend = "Vulkan1";
     CHECK(api->context_create(&config, &context, &error) == MRT_OK && context);
 
     mrt_render_request_v1 *request = &future.request;

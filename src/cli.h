@@ -7,11 +7,14 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace mrt {
 
+std::string_view backend_device_name(std::string_view name);
+
 inline void default_codec_precision(const std::string & backend) {
-    if (backend != "cuda" || std::getenv("GGML_CUDA_TF32")) {
+    if ((backend != "cuda" && backend.compare(0, 4, "CUDA") != 0) || std::getenv("GGML_CUDA_TF32")) {
         return;
     }
     // The pinned GGML fork reads this when it creates its cuBLAS handles.
