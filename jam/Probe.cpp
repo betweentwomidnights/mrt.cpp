@@ -11,13 +11,35 @@ using namespace mrtjam;
 int main(int argc, char** argv) {
   const int seconds = argc > 1 ? std::atoi(argv[1]) : 5;
   const int port = argc > 2 ? std::atoi(argv[2]) : 8765;
-  if (seconds < 1 || seconds > 3600 || port < 1 || port > 65535 || argc > 4) {
-    std::cerr << "Usage: mrt-jam-probe [seconds] [port] [recording-directory]\n";
+  const auto usage = [] {
+    std::cerr << "Usage: mrt-jam-probe [seconds] [port] [recording-directory] "
+                 "[--timing-csv file] [--prompt text] [--model base|dnb-lora-10|dnb-lora-full]\n";
     return 1;
+  };
+  if (seconds < 1 || seconds > 3600 || port < 1 || port > 65535) return usage();
+
+  StartOptions options;
+  options.port = static_cast<uint16_t>(port);
+  LivePrompts prompts;
+  std::filesystem::path recording;
+  for (int i = 3; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--timing-csv" && i + 1 < argc) options.traceCsv = argv[++i];
+    else if (arg == "--prompt" && i + 1 < argc) {
+      prompts[0].text = argv[++i];
+      options.liveStyles = true;
+    } else if (arg == "--model" && i + 1 < argc) {
+      const std::string model = argv[++i];
+      if (model == "dnb-lora-10") options.model = 1;
+      else if (model == "dnb-lora-full") options.model = 2;
+      else if (model != "base") return usage();
+    } else if (recording.empty() && arg.rfind("--", 0) != 0) recording = arg;
+    else return usage();
   }
   SparkStream stream;
   TakeRecorder recorder;
-  stream.start({0, static_cast<uint16_t>(port)});
+  stream.setStyles(prompts);
+  stream.start(options);
   auto wait = std::chrono::steady_clock::now() + 25s;
   while (stream.phase() == Phase::connecting && std::chrono::steady_clock::now() < wait)
     std::this_thread::sleep_for(10ms);
@@ -25,7 +47,7 @@ int main(int argc, char** argv) {
     std::cerr << stream.message() << '\n';
     return 1;
   }
-  if (argc > 3) recorder.start(argv[3]);
+  if (!recording.empty()) recorder.start(recording);
   const auto start = std::chrono::steady_clock::now();
   const auto count = static_cast<uint32_t>(seconds * 25);
   int replies = 0, nonzero = 0, sessions = 0, noConnection = 0, gaps = 0, peakRtt = 0;
@@ -45,7 +67,7 @@ int main(int argc, char** argv) {
     }
     if (epoch) stream.pushCapture(packet);
     else ++noConnection;
-    if (argc > 3) recorder.append(packet.pcm, nullptr);
+    if (!recording.empty()) recorder.append(packet.pcm, nullptr);
     std::this_thread::sleep_until(start + (index + 1) * 40ms);
     Block result;
     while (stream.popPlayback(result)) {

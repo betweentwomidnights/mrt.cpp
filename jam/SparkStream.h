@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -18,6 +19,7 @@ struct Block {
   uint32_t epoch = 0;
   uint32_t sequence = 0;
   StereoPacket pcm{};
+  int64_t capturedAtUs = 0;
 };
 
 class BlockQueue {
@@ -42,6 +44,7 @@ struct StartOptions {
   uint16_t port = 8765;
   int role = 1;
   bool liveStyles = false;
+  std::filesystem::path traceCsv;
 };
 
 class SparkStream {
@@ -52,7 +55,7 @@ public:
   void stop();
   void setStyles(const LivePrompts& prompts);
   bool popPlayback(Block& block) { return playback_.pop(block); }
-  bool pushCapture(const Block& block);
+  bool pushCapture(Block& block);
   Phase phase() const { return phase_.load(); }
   uint32_t epoch() const { return phase() == Phase::live ? liveEpoch_.load() : 0; }
   uint32_t lead() const { return lead_.load(); }
@@ -64,6 +67,7 @@ private:
   BlockQueue capture_, playback_;
   std::atomic<Phase> phase_{Phase::stopped};
   std::atomic<uint64_t> latestCapture_{0};
+  std::atomic<bool> traceEnabled_{false};
   std::atomic<uint32_t> liveEpoch_{0}, lead_{0};
   std::atomic<int> rtt_{0};
   uint32_t nextEpoch_ = 0;

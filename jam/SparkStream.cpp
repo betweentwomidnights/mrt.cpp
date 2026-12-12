@@ -7,6 +7,7 @@
 #include <charconv>
 #include <chrono>
 #include <exception>
+#include <fstream>
 #include <stdexcept>
 
 using namespace std::chrono_literals;
@@ -90,6 +91,20 @@ struct WireBlock {
 };
 static_assert(sizeof(WireBlock) == 7684);
 
+struct TimedReply {
+  WireBlock audio;
+  std::array<uint32_t, 3> previousTick;
+  uint32_t sparkQueueUs;
+  uint32_t sparkExchangeUs;
+};
+static_assert(sizeof(TimedReply) == sizeof(WireBlock) + 20);
+
+using Clock = std::chrono::steady_clock;
+
+int64_t nowUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+}
+
 std::string quoteJson(const std::string& text) {
   constexpr char hex[] = "0123456789abcdef";
   std::string result = "\"";
@@ -104,12 +119,22 @@ std::string quoteJson(const std::string& text) {
   return result + '"';
 }
 
+bool readyFlag(const std::string& message, const char* name) {
+  const auto field = message.find(name);
+  if (field == std::string::npos) return false;
+  const auto colon = message.find(':', field);
+  if (colon == std::string::npos) return false;
+  const auto value = message.find_first_not_of(" \t\r\n", colon + 1);
+  return value != std::string::npos && message.compare(value, 4, "true") == 0;
+}
+
 uint32_t warmUp(Socket& socket, StartOptions options, const std::string& styles) {
   constexpr const char* models[]{"base", "dnb-lora-10", "dnb-lora-full"};
   constexpr const char* roles[]{"bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "bass+drums+other"};
   auto config = std::string("{\"type\":\"start\",\"prompts\":[],\"earlyOutput\":true,\"model\":\"")
       + models[std::clamp(options.model, 0, 2)] + "\",\"role\":\"" + roles[std::clamp(options.role, 0, 6)] + '"';
   if (options.liveStyles) config += ",\"styles\":" + styles;
+  if (!options.traceCsv.empty()) config += ",\"timing\":true";
   config += '}';
   socket.send(config.data(), config.size(), true);
   for (int i = 0; i < 2; ++i) {
@@ -117,11 +142,10 @@ uint32_t warmUp(Socket& socket, StartOptions options, const std::string& styles)
     const auto count = socket.receive(reply, sizeof(reply), true);
     const std::string message(reply, count);
     if (message.find("\"ready\"") != std::string::npos) {
-      if (options.liveStyles) {
-        const auto capability = message.find("\"liveStyles\"");
-        if (capability == std::string::npos || message.find("true", capability) == std::string::npos)
-          throw std::runtime_error("Update the Spark server to use live styles");
-      }
+      if (options.liveStyles && !readyFlag(message, "\"liveStyles\""))
+        throw std::runtime_error("Update the Spark server to use live styles");
+      if (!options.traceCsv.empty() && !readyFlag(message, "\"timing\""))
+        throw std::runtime_error("Update the Spark server to capture block timings");
       const auto field = message.find("\"outputLead\"");
       if (field == std::string::npos) break;
       const auto first = message.find_first_of("0123456789", field);
@@ -164,6 +188,7 @@ bool SparkStream::start(StartOptions options) {
   if (phase() != Phase::stopped && phase() != Phase::failed) return false;
   if (worker_.joinable()) worker_.join();
   rtt_ = 0;
+  traceEnabled_ = !options.traceCsv.empty();
   phase_ = Phase::connecting;
   worker_ = std::thread(&SparkStream::run, this, options);
   return true;
@@ -198,7 +223,8 @@ std::string SparkStream::styleJson(uint64_t& revision) {
   return json + ']';
 }
 
-bool SparkStream::pushCapture(const Block& block) {
+bool SparkStream::pushCapture(Block& block) {
+  if (traceEnabled_) block.capturedAtUs = nowUs();
   latestCapture_ = (static_cast<uint64_t>(block.epoch) << 32) | block.sequence;
   return capture_.push(block);
 }
@@ -210,6 +236,27 @@ void SparkStream::run(StartOptions options) {
   {
     std::lock_guard<std::mutex> lock(messageMutex_);
     message_.clear();
+  }
+  std::ofstream trace;
+  const bool timed = !options.traceCsv.empty();
+  if (timed) {
+    std::error_code error;
+    if (std::filesystem::exists(options.traceCsv, error)) {
+      std::lock_guard<std::mutex> lock(messageMutex_);
+      message_ = "Timing CSV already exists. Choose a new file.";
+      phase_ = Phase::failed;
+      return;
+    }
+    trace.open(options.traceCsv);
+    if (!trace) {
+      std::lock_guard<std::mutex> lock(messageMutex_);
+      message_ = "Could not open timing CSV";
+      phase_ = Phase::failed;
+      return;
+    }
+    trace << "epoch,input_sequence,wire_sequence,playback_sequence,client_queue_us,round_trip_us,"
+             "spark_queue_us,spark_exchange_us,outside_spark_us,deadline_us,slack_us,"
+             "previous_encode_us,previous_transformer_us,previous_decode_us\n";
   }
   while (phase() != Phase::closing) {
     try {
@@ -226,10 +273,10 @@ void SparkStream::run(StartOptions options) {
       if (starting == Phase::closing || !phase_.compare_exchange_strong(starting, Phase::live)) break;
 
       // Keep transmitting in order while earlier blocks are in flight.
-      using Clock = std::chrono::steady_clock;
       constexpr uint32_t window = 8;
       struct Pending {
-        std::atomic<Clock::duration::rep> sentAt{0};
+        std::atomic<int64_t> capturedAtUs{0};
+        std::atomic<int64_t> sentAtUs{0};
         std::atomic<uint32_t> inputSequence{0};
       };
       std::array<Pending, window> pending;
@@ -257,7 +304,8 @@ void SparkStream::run(StartOptions options) {
             if ((latest >> 32) == epoch && static_cast<uint32_t>(latest) - input.sequence > 2) continue;
             WireBlock wire{sent, input.pcm};
             pending[sent % window].inputSequence = input.sequence;
-            pending[sent % window].sentAt = Clock::now().time_since_epoch().count();
+            pending[sent % window].capturedAtUs = input.capturedAtUs;
+            pending[sent % window].sentAtUs = nowUs();
             socket.send(&wire, sizeof(wire), false);
             ++sent;
           }
@@ -270,16 +318,29 @@ void SparkStream::run(StartOptions options) {
       uint32_t sequence = 0;
       try {
         while (phase() == Phase::live) {
-          WireBlock wire;
-          if (socket.receive(&wire, sizeof(wire), false) != sizeof(wire) || wire.sequence != sequence)
+          TimedReply reply;
+          const auto bytes = timed ? sizeof(reply) : sizeof(reply.audio);
+          if (socket.receive(&reply, bytes, false) != bytes || reply.audio.sequence != sequence)
             throw std::runtime_error("Spark returned an out-of-sequence audio block");
           const auto& request = pending[sequence % window];
-          const auto sent = Clock::duration(request.sentAt.load());
-          const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-              Clock::now().time_since_epoch() - sent).count();
+          const auto sent = request.sentAtUs.load();
+          const auto captured = request.capturedAtUs.load();
+          const auto elapsed = nowUs() - sent;
           rtt_ = static_cast<int>(elapsed / 100);
-          playback_.push({epoch, request.inputSequence.load() + lead, wire.pcm});
+          const auto inputSequence = request.inputSequence.load();
+          const auto target = inputSequence + lead;
+          playback_.push({epoch, target, reply.audio.pcm});
           received.store(++sequence);
+          if (timed && trace) {
+            const auto queue = sent - captured;
+            const auto outside = elapsed - reply.sparkQueueUs - reply.sparkExchangeUs;
+            const auto budget = static_cast<int64_t>(lead - 1) * framesPerPacket * 1000000 / sampleRate;
+            trace << epoch << ',' << inputSequence << ',' << reply.audio.sequence << ',' << target << ','
+                  << queue << ',' << elapsed << ',' << reply.sparkQueueUs << ',' << reply.sparkExchangeUs << ','
+                  << outside << ',' << budget << ',' << budget - queue - elapsed;
+            for (const auto time : reply.previousTick) trace << ',' << time;
+            trace << '\n';
+          }
         }
       } catch (...) {
         receiveError = std::current_exception();

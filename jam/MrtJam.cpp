@@ -3,8 +3,10 @@
 #include "IControls.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
@@ -23,6 +25,16 @@ const IColor green{255, 169, 237, 173};
 using Text = ITextControl;
 
 int rowTag(int row, RowControl control) { return kRows + row * kRowControls + control; }
+
+std::filesystem::path tracePath() {
+  size_t length = 0;
+  if (_wgetenv_s(&length, nullptr, 0, L"MRT_JAM_TRACE_DIR") || length <= 1) return {};
+  std::wstring directory(length, L'\0');
+  if (_wgetenv_s(&length, directory.data(), directory.size(), L"MRT_JAM_TRACE_DIR")) return {};
+  directory.resize(length - 1);
+  const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
+  return std::filesystem::path(directory) / (L"mrt-timing-" + std::to_wstring(stamp) + L".csv");
+}
 
 class PromptField : public IEditableTextControl {
 public:
@@ -117,6 +129,7 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
         options.model = GetParam(kModel)->Int();
         options.role = GetParam(kRole)->Int();
         options.liveStyles = true;
+        options.traceCsv = tracePath();
         if (stream_.start(options)) missed_ = 0;
       }
     }, "Start", buttonStyle), kTransport);

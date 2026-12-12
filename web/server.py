@@ -246,7 +246,7 @@ async def stream_session(request):
                                     pcm = await exchange(process, packet[SEQUENCE.size:], timing)
                                 if timing:
                                     elapsed = (perf_counter_ns() - started) // 1000
-                                    header += SERVER_TIMING.pack((started - arrived) // 1000, elapsed)
+                                    pcm += SERVER_TIMING.pack((started - arrived) // 1000, elapsed)
                                 await ws.send_bytes(header + pcm)
                                 expected = (expected + 1) % (1 << 32)
                 finally:

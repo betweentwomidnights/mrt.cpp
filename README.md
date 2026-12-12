@@ -44,6 +44,8 @@ Use **+** and **−** to add or remove up to four style rows. Click a field and 
 
 The audio callback exchanges timed PCM blocks with `jam/SparkStream`. Keeping inference and the transport off the audio callback leaves room for an embedded engine alongside the Spark server later. `build-jam/Release/mrt-jam-probe.exe` exercises the Spark stream with synthetic audio, without opening an audio device.
 
+For dropout diagnostics, run `build-jam/Release/mrt-jam-probe.exe 60 8765 --timing-csv trace.csv` or set `MRT_JAM_TRACE_DIR` to an existing directory before launching Jam. The traces record durations only. The CSV splits each round trip into Spark queue time, engine exchange, and time outside the Spark bridge. That last value includes both directions of the SSH/WebSocket path and client overhead. The `previous_*` columns report the previous wire block's codec and transformer work because MRT3 sends the audio reply before processing the current input. `slack_us` estimates the deadline at 0 ms extra delay from the capture timestamp. Blocks dropped before transmission appear as gaps in `input_sequence`.
+
 ## Use the browser interface
 
 Build the CUDA image on the Spark after initializing the GGML submodule. The image builds MRT3 with CUDA Graphs and native MusicCoCa and uses the Q8_0 transformer by default. The model and MusicCoCa directories are mounted read-only.
