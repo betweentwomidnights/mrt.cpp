@@ -118,6 +118,56 @@ typedef struct {
 
 MRT_API const mrt_api_v1 *MRT_CALL mrt_get_api(uint32_t abi_version);
 
+/* The streaming table is resolved independently of the offline table above. */
+#define MRT_STREAM_ABI_VERSION_1 1u
+#define MRT_STREAM_SAMPLE_RATE_V1 48000u
+#define MRT_STREAM_CHANNELS_V1 2u
+#define MRT_STREAM_BLOCK_FRAMES_V1 1920u
+#define MRT_STREAM_LEAD_V1 5u
+
+typedef struct mrt_stream mrt_stream;
+
+typedef struct {
+    uint32_t size;
+    int32_t role;
+    uint32_t seed;
+    float temperature;
+    uint32_t top_k;
+    int32_t style_tokens[MRT_STYLE_LEVELS_V1];
+} mrt_stream_config_v1;
+
+typedef struct {
+    uint32_t size;
+    uint32_t encode_us;
+    uint32_t generate_us;
+    uint32_t decode_us;
+} mrt_stream_timing_v1;
+
+#define MRT_STREAM_CONFIG_V1_MIN_SIZE (offsetof(mrt_stream_config_v1, style_tokens) + MRT_STYLE_LEVELS_V1 * sizeof(int32_t))
+#define MRT_STREAM_TIMING_V1_MIN_SIZE (offsetof(mrt_stream_timing_v1, decode_us) + sizeof(uint32_t))
+
+typedef struct {
+    uint32_t size;
+    uint32_t abi_version;
+    void (MRT_CALL *config_init)(mrt_stream_config_v1 *);
+    /* Off the audio callback. The context can be destroyed after creation. */
+    mrt_status_v1 (MRT_CALL *create)(const mrt_context *, const mrt_stream_config_v1 *, mrt_stream **, mrt_error_v1 *);
+    void (MRT_CALL *destroy)(mrt_stream *);
+    /* Call on a worker owning its context. Slots at zero weight are ignored. */
+    mrt_status_v1 (MRT_CALL *encode_style)(mrt_context *, const mrt_prompt_v1 *, uint32_t prompt_count,
+                                         uint32_t prompt_stride, uint32_t seed, int32_t *tokens,
+                                         uint32_t token_count, mrt_error_v1 *);
+    /* Serialize stream calls. Pass NULL and zero to clear the current style. */
+    mrt_status_v1 (MRT_CALL *set_style)(mrt_stream *, const int32_t *tokens, uint32_t token_count, mrt_error_v1 *);
+    /* Take one reply before advancing the input for that tick. Both buffers
+       contain exactly MRT_STREAM_BLOCK_FRAMES_V1 interleaved stereo frames. */
+    mrt_status_v1 (MRT_CALL *reply)(mrt_stream *, float *audio, uint32_t frames, mrt_error_v1 *);
+    mrt_status_v1 (MRT_CALL *advance)(mrt_stream *, const float *audio, uint32_t frames,
+                                    mrt_stream_timing_v1 *, mrt_error_v1 *);
+} mrt_stream_api_v1;
+
+MRT_API const mrt_stream_api_v1 *MRT_CALL mrt_get_stream_api(uint32_t abi_version);
+
 #ifdef __cplusplus
 }
 #endif

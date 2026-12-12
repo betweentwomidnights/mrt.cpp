@@ -1,9 +1,9 @@
 #include "cli.h"
 #include "mrt/c_api_v1.h"
+#include "runtime.h"
 #include "stream.h"
 #include "wav.h"
 
-#include "ggml-backend.h"
 #include "httplib.h"
 #include "yyjson.h"
 
@@ -111,7 +111,7 @@ std::string write_json(yyjson_mut_doc *doc) {
 }
 
 std::string props() {
-    ggml_backend_load_all();
+    mrt::load_backends();
     MutableJson doc(yyjson_mut_doc_new(nullptr), yyjson_mut_doc_free);
     auto *root = yyjson_mut_obj(doc.get());
     yyjson_mut_doc_set_root(doc.get(), root);
@@ -271,10 +271,7 @@ void run_live(httplib::ws::WebSocket & socket, const Paths &paths) {
     mrt::default_codec_precision(paths.backend);
     mrt::AccompanimentStream engine({paths.model, paths.codec, paths.backend}, condition, [&] { return style.tokens(); });
     mrt::EarlyStream stream(engine, lead);
-    for (int warm = 0; warm < 16; ++warm) {
-        stream.reply();
-        stream.advance({});
-    }
+    stream.warm_up();
     if (!socket.send("{\"type\":\"ready\",\"outputLead\":" + std::to_string(lead) +
                      ",\"liveStyles\":" + (live ? "true" : "false") + ",\"timing\":false}")) return;
 

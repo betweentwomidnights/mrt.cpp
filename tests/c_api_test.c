@@ -14,6 +14,18 @@ int main(void) {
     CHECK(api && api->size >= sizeof(*api) && api->abi_version == MRT_ABI_VERSION_1);
     CHECK(!mrt_get_api(0) && !mrt_get_api(2) && *api->runtime_version());
 
+    const mrt_stream_api_v1 *stream_api = mrt_get_stream_api(MRT_STREAM_ABI_VERSION_1);
+    CHECK(stream_api && stream_api->size >= sizeof(*stream_api) && stream_api->abi_version == MRT_STREAM_ABI_VERSION_1);
+    CHECK(!mrt_get_stream_api(0) && !mrt_get_stream_api(2));
+    struct { mrt_stream_config_v1 config; unsigned padding; } future_stream = {0};
+    future_stream.config.size = sizeof(future_stream);
+    future_stream.padding = 0x12345678;
+    stream_api->config_init(&future_stream.config);
+    CHECK(future_stream.config.size == sizeof(future_stream) && future_stream.padding == 0x12345678);
+    CHECK(future_stream.config.role == MRT_ROLE_ALL && future_stream.config.seed == 0);
+    CHECK(future_stream.config.top_k == 30 && future_stream.config.temperature == 1);
+    for (unsigned i = 0; i < MRT_STYLE_LEVELS_V1; ++i) CHECK(future_stream.config.style_tokens[i] == -1);
+
     struct { mrt_render_request_v1 request; unsigned padding; } future = {0};
     future.request.size = sizeof(future);
     future.padding = 0x12345678;
@@ -35,6 +47,17 @@ int main(void) {
     CHECK(api->context_create(&config, &context, &error) == MRT_INVALID_ARGUMENT && !context);
     config.backend = "Vulkan1";
     CHECK(api->context_create(&config, &context, &error) == MRT_OK && context);
+
+    mrt_stream *stream = NULL;
+    future_stream.config.style_tokens[0] = 1024;
+    CHECK(stream_api->create(context, &future_stream.config, &stream, &error) == MRT_INVALID_ARGUMENT && !stream);
+    CHECK(strstr(error.message, "style token"));
+    int32_t tokens[MRT_STYLE_LEVELS_V1] = {17};
+    CHECK(stream_api->encode_style(context, NULL, 0, 0, 0, tokens, 1, &error) == MRT_INVALID_ARGUMENT);
+    CHECK(tokens[0] == 17);
+    CHECK(stream_api->encode_style(context, NULL, 0, 0, 0, tokens, MRT_STYLE_LEVELS_V1, &error) == MRT_OK);
+    for (unsigned i = 0; i < MRT_STYLE_LEVELS_V1; ++i) CHECK(tokens[i] == -1);
+    stream_api->destroy(NULL);
 
     mrt_render_request_v1 *request = &future.request;
     request->prime_bars = 2;

@@ -50,6 +50,13 @@ EarlyStream::EarlyStream(AccompanimentStream & engine, std::size_t lead) : engin
     if (lead > max_stream_lead) throw std::invalid_argument("invalid streaming lead");
 }
 
+void EarlyStream::warm_up() {
+    for (int tick = 0; tick < 16; ++tick) {
+        reply();
+        advance({});
+    }
+}
+
 PCMFrame EarlyStream::reply() {
     if (tick_ < accompaniment_advance_frames - lead_ || queue_.empty()) return {};
     const auto frame = queue_.front();

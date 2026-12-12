@@ -34,6 +34,7 @@ private:
 class EarlyStream {
 public:
     EarlyStream(AccompanimentStream & engine, std::size_t lead);
+    void warm_up();
     PCMFrame reply();
     void advance(const PCMFrame & input, StreamTiming * timing = nullptr);
 

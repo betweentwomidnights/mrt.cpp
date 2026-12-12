@@ -1,10 +1,18 @@
-# Darius offline C ABI
+# Darius C ABI
 
 Resolve `mrt_get_api(MRT_ABI_VERSION_1)` from `mrt-runtime` and use the returned function table. The API follows the SA3 and Yuey convention of size-tagged structures and explicit initializers. Set each structure's `size` to its allocated byte count before calling its initializer. Runtime-owned results are released with `render_result_free`. The runtime copies context configuration strings and borrows request audio, prompt strings and callback state for the synchronous call. Serialize requests within one context.
 
 `render` accepts finite interleaved mono or stereo float PCM and produces stereo float PCM at 48 kHz. It resamples the source before calculating the musical timeline. `frames` is the output sample count per channel, and `primed_frames` reports the prefix that was actually used. Prefix audio never appears in the result. Prompts are weighted relative to each other. Callers may also supply 12 MusicCoCa style tokens directly. Use `should_cancel` to cancel between model frames and stages. The codec processes each encode or decode stage as one call.
 
-The Jam client currently uses the `/stream` endpoint. Its remote stream and the pipe CLI share the causal streaming engine. Local Jam embedding still needs a streaming ABI and the client adapter. The V1 table here covers offline accompaniment.
+## Streaming
+
+A host can resolve `mrt_get_stream_api(MRT_STREAM_ABI_VERSION_1)` from the same runtime. Initialize a size-tagged `mrt_stream_config_v1` with `config_init` and create the stream on an inference worker. Creation loads the weights and warms up the graphs. The stream owns the resulting engine and can outlive the context that created it.
+
+For each tick, call `reply` to take one accompaniment block, then call `advance` with one input block. Both are interleaved stereo float PCM, 1,920 frames at 48 kHz. Schedule the reply at the capture sequence plus `MRT_STREAM_LEAD_V1`, the same five-block lead reported to the Jam client. Apply monitor gain in the host. For the same output level as the native WebSocket use a gain of 0.5. The ABI processes every tick in order, so supply silence for missing capture blocks to keep the timeline moving.
+
+Serialize calls on a worker and send PCM to and from the audio callback via queues. To change styles, use `encode_style` on a context owned by a style worker and pass the 12 resulting tokens to `set_style` on the inference worker. Call `set_style` with a null token pointer and a count of zero to clear the style. Pass the byte size in `mrt_stream_timing_v1.size` to receive codec encode, transformer, and codec decode durations in microseconds. A failed argument check leaves the tick available to retry. A runtime failure during `advance` requires a new stream.
+
+The standalone Jam client currently connects to `/stream`. An in-process client can use this table with the same causal engine and playout timing.
 
 ## Native server
 

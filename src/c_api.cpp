@@ -4,6 +4,7 @@
 #include "musiccoca.h"
 #include "offline.h"
 #include "spectrostream.h"
+#include "stream.h"
 #include "wav.h"
 
 #include <algorithm>
@@ -21,6 +22,17 @@ struct mrt_context {
 #ifdef MRT_HAS_MUSICCOCA
     std::unique_ptr<mrt::MusicCoCa> musiccoca;
 #endif
+};
+
+struct mrt_stream {
+    mrt::StyleTokens style;
+    mrt::AccompanimentStream engine;
+    mrt::EarlyStream timeline;
+    bool advance_pending = false;
+    bool failed = false;
+
+    mrt_stream(const mrt::OfflineRender & settings, mrt::Conditioning condition, mrt::StyleTokens tokens)
+        : style(tokens), engine(settings, condition, [this] { return style; }), timeline(engine, mrt::max_stream_lead) {}
 };
 
 namespace {
@@ -61,7 +73,7 @@ mrt_status_v1 boundary(mrt_error_v1 * error, F && operation) noexcept {
     } catch (const std::exception & exception) {
         return set_error(error, MRT_ERROR, exception.what());
     } catch (...) {
-        return set_error(error, MRT_ERROR, "unexpected render error");
+        return set_error(error, MRT_ERROR, "unexpected runtime error");
     }
 }
 
@@ -148,46 +160,76 @@ std::vector<float> input_pcm(const mrt_render_request_v1 & request) {
                                            mrt::codec_sample_rate);
 }
 
-mrt::StyleTokens style_tokens(mrt_context & context, const mrt_render_request_v1 & request) {
+mrt::StyleTokens checked_tokens(const int32_t *tokens, uint32_t count) {
     static_assert(mrt::style_levels == MRT_STYLE_LEVELS_V1);
     mrt::StyleTokens result;
-    result.fill(-1);
-    if (request.style_token_count) {
-        if (request.prompt_count || !request.style_tokens || request.style_token_count != MRT_STYLE_LEVELS_V1) {
-            throw std::invalid_argument("expected 12 style tokens without text prompts");
-        }
-        std::copy_n(request.style_tokens, result.size(), result.begin());
-        if (!std::all_of(result.begin(), result.end(), [](int code) { return code >= -1 && code < mrt::codebook_size; })) {
-            throw std::invalid_argument("style token is out of range");
-        }
+    if (!tokens && !count) {
+        result.fill(-1);
         return result;
     }
-    if (!request.prompt_count) return result;
-    if (!request.prompts || request.prompt_count > 4 || request.prompt_stride < MRT_PROMPT_V1_MIN_SIZE) {
+    if (!tokens || count != result.size()) throw std::invalid_argument("expected 12 style tokens");
+    std::copy_n(tokens, result.size(), result.begin());
+    if (!std::all_of(result.begin(), result.end(), [](int32_t code) { return code >= -1 && code < mrt::codebook_size; })) {
+        throw std::invalid_argument("style token is out of range");
+    }
+    return result;
+}
+
+mrt::Conditioning accompaniment_condition(int32_t role, const mrt::StyleTokens & tokens) {
+    mrt::Conditioning condition{};
+    std::copy(tokens.begin(), tokens.end(), condition.begin());
+    constexpr auto role_index = mrt::style_levels + mrt::audio_levels;
+    condition[role_index] = role;
+    condition[role_index + 1] = 12;
+    condition[role_index + 2] = 6;
+    condition[role_index + 3] = 23;
+    return condition;
+}
+
+bool valid_sampling(int32_t role, uint32_t top_k, float temperature) {
+    return role >= MRT_ROLE_MASKED && role <= MRT_ROLE_ALL && top_k >= 1 && top_k <= mrt::codebook_size
+        && std::isfinite(temperature) && temperature >= 0;
+}
+
+mrt::StyleTokens encode_prompts(mrt_context & context, const mrt_prompt_v1 * prompts,
+                               uint32_t count, uint32_t stride, uint32_t seed) {
+    mrt::StyleTokens result;
+    result.fill(-1);
+    if (!count) return result;
+    if (!prompts || count > 4 || stride < MRT_PROMPT_V1_MIN_SIZE) {
         throw std::invalid_argument("expected up to four size-tagged text prompts");
     }
 #ifdef MRT_HAS_MUSICCOCA
     if (context.musiccoca_directory.empty()) throw Unavailable("text prompts need a MusicCoCa resource directory");
     std::vector<mrt::StyleEmbedding> embeddings;
     std::vector<float> weights;
-    for (uint32_t i = 0; i < request.prompt_count; ++i) {
-        const auto *raw = reinterpret_cast<const unsigned char *>(request.prompts) + size_t(i) * request.prompt_stride;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto *raw = reinterpret_cast<const unsigned char *>(prompts) + size_t(i) * stride;
         mrt_prompt_v1 prompt{};
         std::memcpy(&prompt, raw, MRT_PROMPT_V1_MIN_SIZE);
-        if (prompt.size < MRT_PROMPT_V1_MIN_SIZE || prompt.size > request.prompt_stride ||
+        if (prompt.size < MRT_PROMPT_V1_MIN_SIZE || prompt.size > stride ||
             !prompt.text || !*prompt.text || !std::isfinite(prompt.weight) || prompt.weight < 0) {
             throw std::invalid_argument("invalid style prompt");
         }
         if (prompt.weight == 0) continue;
         if (!context.musiccoca) context.musiccoca = std::make_unique<mrt::MusicCoCa>(context.musiccoca_directory);
-        embeddings.push_back(context.musiccoca->embed_text(prompt.text, request.seed));
+        embeddings.push_back(context.musiccoca->embed_text(prompt.text, seed));
         weights.push_back(prompt.weight);
     }
     return embeddings.empty() ? result : context.musiccoca->blend(embeddings, weights);
 #else
     (void) context;
+    (void) seed;
     throw Unavailable("this MRT runtime was built without native MusicCoCa");
 #endif
+}
+
+mrt::StyleTokens style_tokens(mrt_context & context, const mrt_render_request_v1 & request) {
+    if (!request.style_token_count) {
+        return encode_prompts(context, request.prompts, request.prompt_count, request.prompt_stride, request.seed);
+    }
+    if (request.prompt_count) throw std::invalid_argument("expected 12 style tokens without text prompts");
+    return checked_tokens(request.style_tokens, request.style_token_count);
 }
 
 mrt_status_v1 MRT_CALL render(mrt_context * context, const mrt_render_request_v1 * request,
@@ -195,9 +237,7 @@ mrt_status_v1 MRT_CALL render(mrt_context * context, const mrt_render_request_v1
     return boundary(error, [&] {
         if (!context || !request || request->size < MRT_RENDER_REQUEST_V1_MIN_SIZE || !output ||
             output->size < MRT_RENDER_RESULT_V1_MIN_SIZE || output->audio ||
-            request->role < MRT_ROLE_MASKED || request->role > MRT_ROLE_ALL ||
-            request->top_k < 1 || request->top_k > mrt::codebook_size ||
-            !std::isfinite(request->temperature) || request->temperature < 0) {
+            !valid_sampling(request->role, request->top_k, request->temperature)) {
             throw std::invalid_argument("invalid offline render request or result buffer");
         }
         auto settings = context->settings;
@@ -210,13 +250,7 @@ mrt_status_v1 MRT_CALL render(mrt_context * context, const mrt_render_request_v1
         cancel();
         auto stereo = input_pcm(*request);
         const auto tokens = style_tokens(*context, *request);
-        mrt::Conditioning condition{};
-        std::copy(tokens.begin(), tokens.end(), condition.begin());
-        constexpr auto role = mrt::style_levels + mrt::audio_levels;
-        condition[role] = request->role;
-        condition[role + 1] = 12;
-        condition[role + 2] = 6;
-        condition[role + 3] = 23;
+        const auto condition = accompaniment_condition(request->role, tokens);
         const auto rendered = mrt::render_offline(settings, std::move(stereo), condition,
             [&](mrt::RenderStage stage, size_t completed, size_t total) {
                 if (request->progress) request->progress(request->callback_user, static_cast<uint32_t>(stage), completed, total);
@@ -237,8 +271,113 @@ const mrt_api_v1 api{
     result_init, context_create, context_destroy, render, result_free
 };
 
+static_assert(mrt::codec_sample_rate == MRT_STREAM_SAMPLE_RATE_V1);
+static_assert(mrt::PCMFrame{}.size() == MRT_STREAM_CHANNELS_V1 * MRT_STREAM_BLOCK_FRAMES_V1);
+static_assert(mrt::max_stream_lead == MRT_STREAM_LEAD_V1);
+
+void MRT_CALL stream_config_init(mrt_stream_config_v1 * config) {
+    mrt_stream_config_v1 defaults{};
+    defaults.role = MRT_ROLE_ALL;
+    defaults.temperature = 1;
+    defaults.top_k = 30;
+    std::fill_n(defaults.style_tokens, MRT_STYLE_LEVELS_V1, -1);
+    initialize(config, MRT_STREAM_CONFIG_V1_MIN_SIZE, defaults);
+}
+
+mrt_status_v1 MRT_CALL stream_create(const mrt_context * context, const mrt_stream_config_v1 * config,
+                                     mrt_stream ** out, mrt_error_v1 * error) {
+    if (out) *out = nullptr;
+    return boundary(error, [&] {
+        if (!out || !context || !config || config->size < MRT_STREAM_CONFIG_V1_MIN_SIZE ||
+            !valid_sampling(config->role, config->top_k, config->temperature)) {
+            throw std::invalid_argument("invalid streaming configuration");
+        }
+        const auto tokens = checked_tokens(config->style_tokens, MRT_STYLE_LEVELS_V1);
+        auto settings = context->settings;
+        settings.sampling = {config->temperature, static_cast<int>(config->top_k), config->seed};
+        mrt::default_codec_precision(settings.backend);
+        auto stream = std::make_unique<mrt_stream>(settings, accompaniment_condition(config->role, tokens), tokens);
+        stream->timeline.warm_up();
+        *out = stream.release();
+    });
+}
+
+void MRT_CALL stream_destroy(mrt_stream * stream) { delete stream; }
+
+mrt_status_v1 MRT_CALL stream_encode_style(mrt_context * context, const mrt_prompt_v1 * prompts,
+                                            uint32_t count, uint32_t stride, uint32_t seed,
+                                            int32_t * tokens, uint32_t token_count, mrt_error_v1 * error) {
+    return boundary(error, [&] {
+        if (!context || !tokens || token_count != MRT_STYLE_LEVELS_V1) {
+            throw std::invalid_argument("expected a context and 12 output style tokens");
+        }
+        const auto encoded = encode_prompts(*context, prompts, count, stride, seed);
+        std::copy(encoded.begin(), encoded.end(), tokens);
+    });
+}
+
+void check_stream(const mrt_stream * stream) {
+    if (!stream) throw std::invalid_argument("missing streaming context");
+    if (stream->failed) throw std::runtime_error("stream processing failed; start a new stream");
+}
+
+mrt_status_v1 MRT_CALL stream_set_style(mrt_stream * stream, const int32_t * tokens, uint32_t count, mrt_error_v1 * error) {
+    return boundary(error, [&] {
+        check_stream(stream);
+        stream->style = checked_tokens(tokens, count);
+    });
+}
+
+mrt_status_v1 MRT_CALL stream_reply(mrt_stream * stream, float * audio, uint32_t frames, mrt_error_v1 * error) {
+    return boundary(error, [&] {
+        check_stream(stream);
+        if (!audio || frames != MRT_STREAM_BLOCK_FRAMES_V1 || stream->advance_pending) {
+            throw std::invalid_argument("expected a reply buffer in reply-then-advance order");
+        }
+        const auto block = stream->timeline.reply();
+        std::copy(block.begin(), block.end(), audio);
+        stream->advance_pending = true;
+    });
+}
+
+mrt_status_v1 MRT_CALL stream_advance(mrt_stream * stream, const float * audio, uint32_t frames,
+                                      mrt_stream_timing_v1 * timing, mrt_error_v1 * error) {
+    return boundary(error, [&] {
+        check_stream(stream);
+        if (!audio || frames != MRT_STREAM_BLOCK_FRAMES_V1 || !stream->advance_pending ||
+            (timing && timing->size < MRT_STREAM_TIMING_V1_MIN_SIZE)) {
+            throw std::invalid_argument("expected an input buffer in reply-then-advance order");
+        }
+        mrt::PCMFrame block;
+        if (!std::all_of(audio, audio + block.size(), [](float sample) { return std::isfinite(sample); })) {
+            throw std::invalid_argument("streaming input contains non-finite samples");
+        }
+        std::copy_n(audio, block.size(), block.begin());
+        mrt::StreamTiming measured{};
+        // An engine error may leave a partially advanced stream. Only resume on success.
+        stream->failed = true;
+        stream->timeline.advance(block, timing ? &measured : nullptr);
+        stream->failed = false;
+        stream->advance_pending = false;
+        if (timing) {
+            timing->encode_us = measured[0];
+            timing->generate_us = measured[1];
+            timing->decode_us = measured[2];
+        }
+    });
+}
+
+const mrt_stream_api_v1 stream_api{
+    sizeof(mrt_stream_api_v1), MRT_STREAM_ABI_VERSION_1, stream_config_init, stream_create, stream_destroy,
+    stream_encode_style, stream_set_style, stream_reply, stream_advance
+};
+
 }  // namespace
 
 const mrt_api_v1 * MRT_CALL mrt_get_api(uint32_t abi_version) {
     return abi_version == MRT_ABI_VERSION_1 ? &api : nullptr;
+}
+
+const mrt_stream_api_v1 * MRT_CALL mrt_get_stream_api(uint32_t abi_version) {
+    return abi_version == MRT_STREAM_ABI_VERSION_1 ? &stream_api : nullptr;
 }
