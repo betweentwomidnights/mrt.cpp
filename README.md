@@ -23,6 +23,25 @@ The depth decoder keeps one GGML graph per RVQ level so CUDA can replay it acros
 
 For Vulkan, install Vulkan development headers, `glslc`, and the SPIR-V Headers CMake package, then configure with `-DMRT_VULKAN=ON`. Select `--backend vulkan` at runtime. See [the benchmark and profiling commands](docs/BENCHMARKS.md).
 
+## Jam on Windows
+
+MRT3 Jam is a standalone iPlug2 app for playing through an ASIO interface while the Spark generates accompaniment. It uses the same `mrt-live` service and SSH tunnel as the browser interface below.
+
+Build with Visual Studio 2022 and the Desktop development with C++ workload.
+
+```powershell
+git submodule update --init jam/vendor/iPlug2
+cmake -S jam -B build-jam -G 'Visual Studio 17 2022' -A x64
+cmake --build build-jam --config Release
+& .\build-jam\out\MrtJam.exe
+```
+
+Under **File > Preferences**, choose ASIO, your interface, and 48 kHz. For a guitar plugged into the Focusrite's second jack, keep **Guitar input** on **Input 2**. The app streams that channel to the Spark and plays the drum accompaniment. Pick **MRT3 base** or one of the LoRA checkpoints configured on the server, then click **Start**. The app uses audio conditioning with an empty style prompt.
+
+**Dry** adjusts local guitar monitoring. Leave it at zero when using the interface's direct monitor. Start with **Extra delay** at 0 ms and try 40 ms if the missed output counter rises. With a session running, **Record** and **Finish take** save a time-aligned stereo WAV in `Music/MRT3 Jam`. The monitor levels and extra delay affect listening independently of the recording mix.
+
+The audio callback exchanges timed PCM blocks with `jam/SparkStream`. Keeping inference and the transport off the audio callback leaves room for an embedded engine alongside the Spark server later. `build-jam/Release/mrt-jam-probe.exe` exercises the Spark stream with synthetic audio, without opening an audio device.
+
 ## Use the browser interface
 
 Build the CUDA image on the Spark after initializing the GGML submodule. The image builds MRT3 with CUDA Graphs and native MusicCoCa and uses the Q8_0 transformer by default. The model and MusicCoCa directories are mounted read-only.

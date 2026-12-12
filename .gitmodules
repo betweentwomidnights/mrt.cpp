@@ -1,3 +1,7 @@
 [submodule "ggml"]
 	path = ggml
 	url = https://github.com/betweentwomidnights/ggml.git
+[submodule "jam/vendor/iPlug2"]
+	path = jam/vendor/iPlug2
+	url = https://github.com/betweentwomidnights/iPlug2.git
+	branch = sa3-demo-tempo

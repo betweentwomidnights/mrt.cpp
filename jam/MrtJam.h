@@ -1,0 +1,24 @@
+#pragma once
+#include "IPlug_include_in_plug_hdr.h"
+#include "SparkStream.h"
+
+enum Params { kModel, kGuitarInput, kDelay, kDry, kWet, kParams };
+
+class MrtJam final : public iplug::Plugin {
+public:
+  explicit MrtJam(const iplug::InstanceInfo& info);
+  void ProcessBlock(iplug::sample** inputs, iplug::sample** outputs, int frames) override;
+  void OnReset() override;
+  void OnIdle() override;
+private:
+  mrtjam::SparkStream stream_;
+  mrtjam::Block captured_{};
+  std::array<mrtjam::Block, mrtjam::slots> future_{};
+  std::atomic<int> missed_{0};
+  std::atomic<bool> rateOkay_{false};
+  std::atomic<float> inputPeak_{0};
+  uint32_t epoch_ = 0;
+  uint32_t sequence_ = 0;
+  int offset_ = 0;
+  const mrtjam::Block* playing_ = nullptr;
+};
