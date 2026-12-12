@@ -9,11 +9,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -241,10 +245,140 @@ mrt::PCMFrame pcm_input(std::string_view source) {
     return frame;
 }
 
-std::string sequence_header(uint32_t sequence) {
-    std::string header(4, '\0');
-    for (unsigned i = 0; i < 4; ++i) header[i] = static_cast<char>((sequence >> (8*i)) & 255);
-    return header;
+void append_u32(std::string &packet, uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) packet.push_back(static_cast<char>((value >> (8*i)) & 255));
+}
+
+using StreamClock = std::chrono::steady_clock;
+
+uint32_t elapsed_us(StreamClock::time_point from, StreamClock::time_point to) {
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(to - from).count();
+    return static_cast<uint32_t>(std::min<int64_t>(us, std::numeric_limits<uint32_t>::max()));
+}
+
+struct LiveMessage {
+    httplib::ws::ReadResult opcode = httplib::ws::ReadResult::Fail;
+    std::string body;
+    StreamClock::time_point arrived{};
+};
+
+class LiveMessages {
+public:
+    LiveMessages(httplib::ws::WebSocket &socket, bool timed) : socket_(socket) {
+        if (timed) reader_ = std::thread([this] { read_ahead(); });
+    }
+
+    ~LiveMessages() {
+        if (!reader_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+            if (!done_) socket_.interrupt();
+        }
+        changed_.notify_all();
+        reader_.join();
+    }
+
+    LiveMessage next() {
+        if (!reader_.joinable()) {
+            LiveMessage message;
+            message.opcode = socket_.read(message.body);
+            return message;
+        }
+        std::unique_lock<std::mutex> lock(mutex_);
+        changed_.wait(lock, [this] { return done_ || !queue_.empty(); });
+        if (queue_.empty()) {
+            if (error_) std::rethrow_exception(error_);
+            return {};
+        }
+        auto message = std::move(queue_.front());
+        queue_.pop_front();
+        changed_.notify_one();
+        return message;
+    }
+private:
+    void read_ahead() {
+        std::exception_ptr error;
+        try {
+            for (;;) {
+                LiveMessage message;
+                if (!(message.opcode = socket_.read(message.body))) break;
+                message.arrived = StreamClock::now();
+                std::unique_lock<std::mutex> lock(mutex_);
+                changed_.wait(lock, [this] { return stopping_ || queue_.size() < 16; });
+                if (stopping_) break;
+                queue_.push_back(std::move(message));
+                changed_.notify_one();
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            error_ = error;
+            done_ = true;
+        }
+        changed_.notify_all();
+    }
+
+    httplib::ws::WebSocket &socket_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<LiveMessage> queue_;
+    std::exception_ptr error_;
+    bool stopping_ = false;
+    bool done_ = false;
+    std::thread reader_;
+};
+
+void exchange_live(httplib::ws::WebSocket &socket, mrt::EarlyStream &stream, StyleWorker &style,
+                   Styles &styles, bool live, bool timed) {
+    LiveMessages messages(socket, timed);
+    mrt::StreamTiming previous{};
+    uint32_t next = 0;
+    try {
+        for (auto message = messages.next(); message.opcode; message = messages.next()) {
+            if (message.opcode == httplib::ws::ReadResult::Text) {
+                const auto change = parse(message.body);
+                auto *value = yyjson_doc_get_root(change.get());
+                const auto type = string(yyjson_obj_get(value, "type"));
+                if (live && type == "style") {
+                    style.submit(live_styles(yyjson_obj_get(value, "styles")));
+                } else if (!live && styles.size() == 2 && type == "mix") {
+                    styles[1].second = weight(yyjson_obj_get(value, "value"));
+                    styles[0].second = 1 - styles[1].second;
+                    style.submit(styles);
+                } else {
+                    throw std::invalid_argument("unexpected style control");
+                }
+                continue;
+            }
+            const auto started = timed ? StreamClock::now() : StreamClock::time_point{};
+            std::string reply;
+            reply.reserve(4 + audio_bytes + (timed ? 20 : 0));
+            append_u32(reply, next++);
+            if (message.body.size() != audio_bytes + 4 || message.body.compare(0, 4, reply)) {
+                throw std::invalid_argument("expected an ordered stereo PCM block");
+            }
+            const auto output = stream.reply();
+            for (const auto value : output) {
+                const auto clamped = std::clamp(0.5f * value, -1.f, 1.f);
+                const auto sample = static_cast<uint16_t>(std::min(std::lround(clamped * 32768.f), 32767L));
+                reply.push_back(static_cast<char>(sample & 255));
+                reply.push_back(static_cast<char>(sample >> 8));
+            }
+            if (timed) {
+                for (const auto us : previous) append_u32(reply, us);
+                append_u32(reply, elapsed_us(message.arrived, started));
+                append_u32(reply, elapsed_us(started, StreamClock::now()));
+            }
+            if (!socket.send(reply.data(), reply.size())) return;
+            stream.advance(pcm_input(std::string_view(message.body).substr(4)), timed ? &previous : nullptr);
+        }
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        socket.send(std::string("{\"type\":\"error\",\"message\":\"Darius could not continue streaming\"}"));
+    }
 }
 
 void run_live(httplib::ws::WebSocket & socket, const Paths &paths) {
@@ -259,6 +393,7 @@ void run_live(httplib::ws::WebSocket & socket, const Paths &paths) {
     const bool live = yyjson_obj_get(root, "styles") != nullptr;
     auto styles = live ? live_styles(yyjson_obj_get(root, "styles")) : legacy_styles(root);
     const auto lead = yyjson_is_true(yyjson_obj_get(root, "earlyOutput")) ? mrt::max_stream_lead : 0;
+    const bool timed = yyjson_is_true(yyjson_obj_get(root, "timing"));
     if (!socket.send(std::string("{\"type\":\"loading\"}"))) return;
 
     StyleWorker style(paths.musiccoca, styles);
@@ -273,40 +408,9 @@ void run_live(httplib::ws::WebSocket & socket, const Paths &paths) {
     mrt::EarlyStream stream(engine, lead);
     stream.warm_up();
     if (!socket.send("{\"type\":\"ready\",\"outputLead\":" + std::to_string(lead) +
-                     ",\"liveStyles\":" + (live ? "true" : "false") + ",\"timing\":false}")) return;
-
-    uint32_t next = 0;
-    while (const auto opcode = socket.read(message)) {
-        if (opcode == httplib::ws::ReadResult::Text) {
-            const auto change = parse(message);
-            auto *value = yyjson_doc_get_root(change.get());
-            const auto type = string(yyjson_obj_get(value, "type"));
-            if (live && type == "style") {
-                style.submit(live_styles(yyjson_obj_get(value, "styles")));
-            } else if (!live && styles.size() == 2 && type == "mix") {
-                styles[1].second = weight(yyjson_obj_get(value, "value"));
-                styles[0].second = 1 - styles[1].second;
-                style.submit(styles);
-            } else {
-                throw std::invalid_argument("unexpected style control");
-            }
-            continue;
-        }
-        auto reply = sequence_header(next++);
-        if (message.size() != audio_bytes + 4 || message.compare(0, 4, reply)) {
-            throw std::invalid_argument("expected an ordered stereo PCM block");
-        }
-        const auto output = stream.reply();
-        reply.resize(4 + audio_bytes);
-        for (size_t i = 0; i < output.size(); ++i) {
-            const auto clamped = std::clamp(0.5f * output[i], -1.f, 1.f);
-            const auto sample = static_cast<uint16_t>(std::min(std::lround(clamped * 32768.f), 32767L));
-            reply[4 + 2*i] = static_cast<char>(sample & 255);
-            reply[5 + 2*i] = static_cast<char>(sample >> 8);
-        }
-        if (!socket.send(reply.data(), reply.size())) return;
-        stream.advance(pcm_input(std::string_view(message).substr(4)));
-    }
+                     ",\"liveStyles\":" + (live ? "true" : "false") + ",\"timing\":" +
+                     (timed ? "true}" : "false}"))) return;
+    exchange_live(socket, stream, style, styles, live, timed);
 }
 
 class OfflineEndpoint {

@@ -16032,6 +16032,12 @@ void WebSocket::close(CloseStatus status, const std::string &reason) {
   }
 }
 
+void WebSocket::interrupt() {
+  closed_ = true;
+  ping_cv_.notify_all();
+  detail::shutdown_socket(strm_.socket());
+}
+
 WebSocket::~WebSocket() {
   {
     std::lock_guard<std::mutex> lock(ping_mutex_);

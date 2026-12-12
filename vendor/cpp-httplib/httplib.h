@@ -3726,6 +3726,8 @@ public:
   bool send(const char *data, size_t len);
   void close(CloseStatus status = CloseStatus::Normal,
              const std::string &reason = "");
+  // Interrupt a concurrent read without reading a close response.
+  void interrupt();
   const Request &request() const;
   bool is_open() const;
 
