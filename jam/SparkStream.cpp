@@ -32,7 +32,7 @@ public:
     if (!session_.value) fail("Open WinHTTP", GetLastError());
     WinHttpSetTimeouts(session_.value, 3000, 3000, 3000, 10000);
     connection_.value = WinHttpConnect(session_.value, L"127.0.0.1", port, 0);
-    if (!connection_.value) fail("Open Spark tunnel", GetLastError());
+    if (!connection_.value) fail("Open loopback connection", GetLastError());
     HttpHandle request{WinHttpOpenRequest(connection_.value, L"GET", L"/stream", nullptr,
                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0)};
     const auto origin = L"Origin: http://127.0.0.1:" + std::to_wstring(port) + L"\r\n";
@@ -41,14 +41,14 @@ public:
         !WinHttpSendRequest(request.value, origin.c_str(), static_cast<DWORD>(-1),
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.value, nullptr))
-      fail("Reach the Spark tunnel", GetLastError());
+      fail("Reach the MRT server", GetLastError());
     DWORD status = 0, size = sizeof(status);
     if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
-      fail("Read Spark HTTP status", GetLastError());
-    if (status != 101) fail("Spark rejected the upgrade", status);
+      fail("Read MRT server HTTP status", GetLastError());
+    if (status != 101) fail("MRT server rejected the upgrade", status);
     socket_.value = WinHttpWebSocketCompleteUpgrade(request.value, 0);
-    if (!socket_.value) fail("Upgrade Spark socket", GetLastError());
+    if (!socket_.value) fail("Upgrade MRT server socket", GetLastError());
   }
 
   void shutdown() {
@@ -59,7 +59,7 @@ public:
     const auto type = text ? WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE :
                              WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE;
     const auto error = WinHttpWebSocketSend(socket_.value, type, data, static_cast<DWORD>(bytes));
-    if (error != NO_ERROR) fail("Send audio to Spark", error);
+    if (error != NO_ERROR) fail("Send audio to MRT server", error);
   }
 
   size_t receive(void* buffer, size_t capacity, bool text) {
@@ -69,10 +69,10 @@ public:
       WINHTTP_WEB_SOCKET_BUFFER_TYPE type{};
       const auto error = WinHttpWebSocketReceive(socket_.value, static_cast<char*>(buffer) + used,
                                                  static_cast<DWORD>(capacity - used), &bytes, &type);
-      if (error != NO_ERROR) fail("Receive from Spark", error);
+      if (error != NO_ERROR) fail("Receive from MRT server", error);
       used += bytes;
       if (!text && type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE)
-        throw std::runtime_error("Spark: " + std::string(static_cast<const char*>(buffer), used));
+        throw std::runtime_error("MRT server: " + std::string(static_cast<const char*>(buffer), used));
       if (type == (text ? WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE :
                           WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE))
         return used;
@@ -80,7 +80,7 @@ public:
                           WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE))
         break;
     }
-    throw std::runtime_error("Spark disconnected or returned an invalid message");
+    throw std::runtime_error("MRT server disconnected or returned an invalid message");
   }
 private:
   HttpHandle session_, connection_, socket_;
@@ -144,9 +144,9 @@ uint32_t warmUp(Socket& socket, StartOptions options, const std::string& styles)
     const std::string message(reply, count);
     if (message.find("\"ready\"") != std::string::npos) {
       if (options.liveStyles && !readyFlag(message, "\"liveStyles\""))
-        throw std::runtime_error("Update the Spark server to use live styles");
+        throw std::runtime_error("Update the MRT server to use live styles");
       if (!options.traceCsv.empty() && !readyFlag(message, "\"timing\""))
-        throw std::runtime_error("Update the Spark server to capture block timings");
+        throw std::runtime_error("Update the MRT server to capture block timings");
       const auto field = message.find("\"outputLead\"");
       if (field == std::string::npos) break;
       const auto first = message.find_first_of("0123456789", field);
@@ -158,10 +158,21 @@ uint32_t warmUp(Socket& socket, StartOptions options, const std::string& styles)
       break;
     }
     if (message.find("\"loading\"") == std::string::npos)
-      throw std::runtime_error("Spark: " + message);
+      throw std::runtime_error("MRT server: " + message);
   }
-  throw std::runtime_error("Spark early-output streaming is required");
+  throw std::runtime_error("The MRT server must support early-output streaming");
 }
+}
+
+uint16_t configuredLoopbackPort() {
+  char value[6];
+  const auto length = GetEnvironmentVariableA("MRT_JAM_PORT", value, sizeof(value));
+  if (!length) return defaultLoopbackPort;
+  if (length >= sizeof(value)) return 0;
+  uint16_t port = 0;
+  const auto end = value + length;
+  const auto parsed = std::from_chars(value, end, port);
+  return parsed.ec == std::errc{} && parsed.ptr == end ? port : 0;
 }
 
 bool BlockQueue::push(const Block& block) {
@@ -398,7 +409,7 @@ void SparkStream::run(StartOptions options) {
           TimedReply reply;
           const auto bytes = timed ? sizeof(reply) : sizeof(reply.audio);
           if (socket.receive(&reply, bytes, false) != bytes || reply.audio.sequence != sequence)
-            throw std::runtime_error("Spark returned an out-of-sequence audio block");
+            throw std::runtime_error("MRT server returned an out-of-sequence audio block");
           const auto& request = pending[sequence % window];
           const auto sent = request.sentAtUs.load();
           const auto captured = request.capturedAtUs.load();

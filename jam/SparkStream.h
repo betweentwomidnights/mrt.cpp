@@ -14,6 +14,7 @@ constexpr int sampleRate = 48000;
 constexpr int framesPerPacket = 1920;
 constexpr int samplesPerPacket = 2 * framesPerPacket;
 constexpr unsigned slots = 16;
+constexpr uint16_t defaultLoopbackPort = 8765;
 using StereoPacket = std::array<int16_t, samplesPerPacket>;
 
 struct Block {
@@ -42,7 +43,7 @@ using LivePrompts = std::array<LivePrompt, maxStyles>;
 
 struct StartOptions {
   int model = 0;
-  uint16_t port = 8765;
+  uint16_t port = defaultLoopbackPort;
   int role = 1;
   bool liveStyles = false;
   std::filesystem::path traceCsv;
@@ -50,6 +51,8 @@ struct StartOptions {
 };
 
 std::filesystem::path localRuntimeDirectory();
+// Zero indicates an invalid override.
+uint16_t configuredLoopbackPort();
 
 class SparkStream {
 public:

@@ -12,23 +12,34 @@ using namespace std::chrono_literals;
 using namespace mrtjam;
 int main(int argc, char** argv) {
   const int seconds = argc > 1 ? std::atoi(argv[1]) : 5;
-  const int port = argc > 2 ? std::atoi(argv[2]) : 8765;
   const auto usage = [] {
     std::cerr << "Usage: mrt-jam-probe [seconds] [port] [recording-directory] "
                  "[--timing-csv file] [--prompt text] [--change-prompt text] "
                  "[--skip-capture index] [--model base|dnb-lora-10|dnb-lora-full]\n";
     return 1;
   };
-  if (seconds < 1 || seconds > 3600 || port < 1 || port > 65535) return usage();
-
   StartOptions options;
-  options.port = static_cast<uint16_t>(port);
   options.localRuntime = localRuntimeDirectory();
+  if (seconds < 1 || seconds > 3600) return usage();
+  int firstOption = 2;
+  if (argc > 2 && std::string_view(argv[2]).rfind("--", 0) != 0) {
+    const std::string_view value = argv[2];
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, options.port);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !options.port) return usage();
+    ++firstOption;
+  } else {
+    options.port = configuredLoopbackPort();
+    if (!options.port && options.localRuntime.empty()) {
+      std::cerr << "Set MRT_JAM_PORT to 1–65535 or supply a port on the command line.\n";
+      return 1;
+    }
+  }
   LivePrompts prompts;
   std::string changedPrompt;
   int skipCapture = -1;
   std::filesystem::path recording;
-  for (int i = 3; i < argc; ++i) {
+  for (int i = firstOption; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--timing-csv" && i + 1 < argc) options.traceCsv = argv[++i];
     else if (arg == "--prompt" && i + 1 < argc) {

@@ -48,6 +48,18 @@ The audio callback exchanges timed PCM blocks with a worker. `build-jam/Release/
 
 For dropout diagnostics, run `build-jam/Release/mrt-jam-probe.exe 60 8765 --timing-csv trace.csv` or set `MRT_JAM_TRACE_DIR` to an existing directory before launching Jam. Both the native Darius server and the current Spark bridge support these traces. The CSV splits each round trip into server queue time, reply assembly or engine exchange, and time outside the server. That last value includes both directions of the transport and client overhead. The CSV keeps the existing `spark_*` field names for either server. The `previous_*` columns report the previous wire block's codec and transformer work because MRT3 sends the audio reply before processing the current input. `slack_us` estimates the deadline at 0 ms extra delay from the capture timestamp. Blocks dropped before transmission appear as gaps in `input_sequence`.
 
+### Connect to a managed Darius server
+
+Jam connects to port 8765 on the laptop by default. If you keep the Spark tunnel on that port, set a different `public_port` in gary4local's headless Darius profile and launch Jam with the same port. Both endpoints use the Jam `/stream` protocol.
+
+```powershell
+$env:MRT_JAM_PORT = '18772'
+Remove-Item Env:MRT_JAM_LOCAL_RUNTIME -ErrorAction Ignore
+& .\build-jam\out\MrtJam.exe
+```
+
+The address shown in Jam identifies the selected server. Clear `MRT_JAM_PORT` and relaunch to use the default port. The probe uses the same environment setting when its port argument is omitted.
+
 ### Run Jam on this computer
 
 To use the embedded runtime, start Jam from a PowerShell session with the following variables. Point `MRT_JAM_LOCAL_RUNTIME` to the extracted Windows standalone runtime archive containing `mrt-runtime.dll`, or to a compatible build directory. Point `MRT_MODELS_DIR` to the base model and SpectroStream GGUFs. Q4_K_M is selected when present. For style prompts, set `MRT_MUSICCOCA` if the resources are outside `resources/musiccoca` under the model directory.

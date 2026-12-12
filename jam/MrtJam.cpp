@@ -126,9 +126,10 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
       if (state == Phase::live || state == Phase::connecting || state == Phase::reconnecting) {
         recorder_.finish();
         stream_.stop();
-      } else if (rateOkay_) {
+      } else if (rateOkay_ && (loopbackPort_ || !localRuntime_.empty())) {
         publishStyles();
         StartOptions options;
+        options.port = loopbackPort_;
         options.model = localRuntime_.empty() ? GetParam(kModel)->Int() : 0;
         options.role = GetParam(kRole)->Int();
         options.liveStyles = true;
@@ -268,24 +269,26 @@ void MrtJam::OnIdle() {
   if (!g) return;
   const auto phase = stream_.phase();
   const bool local = !localRuntime_.empty();
-  const char* status = local ? "Local MRT3" : "Spark at localhost:8765";
+  const bool invalidPort = !local && !loopbackPort_;
+  std::string status = local ? "Local MRT3" : "MRT server at " + endpoint_;
   const char* button = "Start";
   if (!rateOkay_) status = "Select 48 kHz in File > Preferences";
-  if (phase == Phase::connecting) { status = local ? "Warming up local MRT3..." : "Warming up on Spark..."; button = "Cancel"; }
-  if (phase == Phase::live) { status = local ? "Live on this computer" : "Live on Spark"; button = "Stop"; }
-  if (phase == Phase::reconnecting) { status = "Reconnecting to Spark..."; button = "Stop"; }
+  if (phase == Phase::connecting) { status = local ? "Warming up local MRT3..." : "Connecting to " + endpoint_ + "..."; button = "Cancel"; }
+  if (phase == Phase::live) { status = local ? "Live on this computer" : "Live at " + endpoint_; button = "Stop"; }
+  if (phase == Phase::reconnecting) { status = "Reconnecting to " + endpoint_ + "..."; button = "Stop"; }
   if (phase == Phase::closing) status = local ? "Stopping..." : "Disconnecting...";
+  if (invalidPort) status = "Set MRT_JAM_PORT to 1–65535 and relaunch";
   const auto take = recorder_.phase();
   const bool showError = phase == Phase::failed || (local && phase == Phase::live);
   const auto error = take == TakePhase::failed ? recorder_.error() :
                      showError ? stream_.message() : std::string{};
-  static_cast<Text*>(g->GetControlWithTag(kStatus))->SetStr(error.empty() ? status : error.c_str());
+  static_cast<Text*>(g->GetControlWithTag(kStatus))->SetStr(error.empty() ? status.c_str() : error.c_str());
   char meters[112];
   std::snprintf(meters, sizeof(meters), "Input %.0f%%     %s %.1f ms     Missed output blocks %d",
-                inputPeak_.load() * 100, local ? "Local tick" : "Spark", stream_.blockTimeTenths() / 10., missed_.load());
+                inputPeak_.load() * 100, local ? "Local tick" : "RTT", stream_.blockTimeTenths() / 10., missed_.load());
   static_cast<Text*>(g->GetControlWithTag(kMeter))->SetStr(meters);
   static_cast<IVButtonControl*>(g->GetControlWithTag(kTransport))->SetLabelStr(button);
-  g->GetControlWithTag(kTransport)->SetDisabled(!rateOkay_ || phase == Phase::closing);
+  g->GetControlWithTag(kTransport)->SetDisabled(invalidPort || !rateOkay_ || phase == Phase::closing);
   g->GetControlWithTag(kRoleControl)->SetDisabled(phase != Phase::stopped && phase != Phase::failed);
   const char* recordLabel = "Record";
   if (take == TakePhase::recording) recordLabel = "Finish take";

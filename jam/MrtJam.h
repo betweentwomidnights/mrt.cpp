@@ -16,6 +16,8 @@ private:
   void publishStyles();
   void rollStyle(int row);
   const std::filesystem::path localRuntime_ = mrtjam::localRuntimeDirectory();
+  const uint16_t loopbackPort_ = mrtjam::configuredLoopbackPort();
+  const std::string endpoint_ = "127.0.0.1:" + std::to_string(loopbackPort_);
   mrtjam::SparkStream stream_;
   mrtjam::TakeRecorder recorder_;
   mrtjam::LivePrompts prompts_;
