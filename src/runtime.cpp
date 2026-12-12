@@ -4,7 +4,13 @@
 
 #include <algorithm>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
+
+#ifdef MRT_COLOCATED_BACKENDS
+#include <filesystem>
+#include <windows.h>
+#endif
 
 namespace mrt {
 
@@ -21,10 +27,32 @@ std::string_view backend_device_name(std::string_view name) {
     return {};
 }
 
+void load_backends() {
+    static std::once_flag backends;
+    std::call_once(backends, [] {
+#ifdef MRT_COLOCATED_BACKENDS
+        // A host can load mrt-runtime.dll from outside the executable directory.
+        static const wchar_t module_anchor = 0;
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               &module_anchor, &module)) {
+            std::wstring path(32768, L'\0');
+            const DWORD size = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+            if (size && size < path.size()) {
+                path.resize(size);
+                ggml_backend_load_all_from_path(std::filesystem::path(path).parent_path().u8string().c_str());
+                return;
+            }
+        }
+#endif
+        ggml_backend_load_all();
+    });
+}
+
 Backend open_backend(const std::string & name, int threads) {
     const auto device_name = std::string(backend_device_name(name));
     if (device_name.empty()) throw std::invalid_argument("invalid GGML backend: " + name);
-    ggml_backend_load_all();
+    load_backends();
     Backend backend(ggml_backend_init_by_name(device_name.c_str(), nullptr), ggml_backend_free);
     if (!backend) {
         throw std::runtime_error("GGML backend unavailable: " + name);

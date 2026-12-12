@@ -18,6 +18,7 @@ using Buffer = Handle<ggml_backend_buffer, ggml_backend_buffer_free>;
 using Allocator = Handle<ggml_gallocr, ggml_gallocr_free>;
 using Tensor = ggml_tensor;
 
+void load_backends();
 Backend open_backend(const std::string & name, int threads);
 Allocator graph_allocator(ggml_backend_t backend);
 constexpr size_t default_graph_nodes = 4096;
