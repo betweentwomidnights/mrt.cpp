@@ -503,10 +503,13 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
     if (std::filesystem::exists(output_path)) {
         throw std::runtime_error("WAV output already exists");
     }
-    const mrt::OfflineRender settings{model_path, codec_path, args.backend, args.threads,
-                                      args, args.priming, args.raw_timing};
+    mrt::OfflineRender settings{model_path, codec_path, args.backend, args.threads,
+                                args, args.priming, args.raw_timing};
     const auto condition = wav_conditioning(args, StyleControl(args).tokens());
-    const auto result = mrt::render_offline(settings, mrt::read_wav_48k(input_path), condition);
+    mrt::WavExtent source;
+    auto audio = mrt::read_wav_48k(input_path, &source);
+    settings.priming.bars = mrt::complete_prime_bars(source.frames, source.sample_rate, settings.priming);
+    const auto result = mrt::render_offline(settings, std::move(audio), condition);
     if (result.primed_samples_per_channel) {
         std::cerr << "Priming with " << result.primed_samples_per_channel << " input samples per channel\n";
     }

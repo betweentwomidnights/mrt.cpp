@@ -4,7 +4,7 @@ Start with a single MRT3 stream conditioned on the guitar and a target role. Use
 
 ## Priming contract
 
-Priming is optional. For DAW audio that starts on a downbeat, pass its BPM, the number of beats per bar at that tempo, and the requested number of prime bars. The renderer replays the first complete bars once, then restarts at the beginning of the take. It keeps model and codec state continuously across that join. The response trims the lead-in after applying the model's accompaniment alignment, so it starts at the original timeline position and has exactly the same sample count as the normalized input. Partial final bars remain in the result. If the input cannot supply the requested prefix, use the complete bars that fit. With no BPM or no complete bar, users can render with priming off.
+Priming is optional. For DAW audio that starts on a downbeat, pass its BPM, the number of beats per bar at that tempo, and the requested number of prime bars. The renderer counts complete bars at the source sample rate, replays the selected bars once, then restarts at the beginning of the take. It keeps model and codec state continuously across that join. The response trims the lead-in after applying the model's accompaniment alignment, so it starts at the original timeline position and has exactly the same sample count as the normalized input. Partial final bars remain in the result. If the input cannot supply the requested prefix, the renderer uses the complete bars that fit. With no BPM, leave priming off.
 
 ```json
 {

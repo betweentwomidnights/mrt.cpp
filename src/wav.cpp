@@ -108,7 +108,7 @@ std::vector<float> resample_interleaved_stereo(std::vector<float> stereo, int ra
     return resample(stereo, rate, target_rate);
 }
 
-std::vector<float> read_wav_stereo(const std::filesystem::path & path, int sample_rate) {
+std::vector<float> read_wav_stereo(const std::filesystem::path & path, int sample_rate, WavExtent * source) {
     if (sample_rate < 1000 || sample_rate > 384000) {
         throw std::runtime_error("invalid output sample rate");
     }
@@ -123,13 +123,13 @@ std::vector<float> read_wav_stereo(const std::filesystem::path & path, int sampl
         throw std::runtime_error("cannot read WAV: " + path.string());
     }
     try {
-        return decode_wav_stereo({reinterpret_cast<const char *>(bytes.data()), bytes.size()}, sample_rate);
+        return decode_wav_stereo({reinterpret_cast<const char *>(bytes.data()), bytes.size()}, sample_rate, source);
     } catch (const std::exception & exception) {
         throw std::runtime_error(std::string(exception.what()) + ": " + path.string());
     }
 }
 
-std::vector<float> decode_wav_stereo(std::string_view bytes, int sample_rate) {
+std::vector<float> decode_wav_stereo(std::string_view bytes, int sample_rate, WavExtent * source) {
     if (sample_rate < 1000 || sample_rate > 384000 || bytes.size() < 12 ||
         std::memcmp(bytes.data(), "RIFF", 4) || std::memcmp(bytes.data() + 8, "WAVE", 4)) {
         throw std::invalid_argument("invalid RIFF/WAVE format or output sample rate");
@@ -191,11 +191,12 @@ std::vector<float> decode_wav_stereo(std::string_view bytes, int sample_rate) {
     for (auto & value : stereo) {
         value = std::clamp(value, -1.0f, 1.0f);
     }
+    if (source) *source = {count, rate};
     return stereo;
 }
 
-std::vector<float> read_wav_48k(const std::filesystem::path & path) {
-    return read_wav_stereo(path, codec_sample_rate);
+std::vector<float> read_wav_48k(const std::filesystem::path & path, WavExtent * source) {
+    return read_wav_stereo(path, codec_sample_rate, source);
 }
 
 namespace {

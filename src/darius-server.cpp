@@ -436,7 +436,8 @@ public:
         const auto model = string(yyjson_obj_get(root, "model"));
         if (!model.empty() && model != "base") throw std::invalid_argument("choose an available model");
         const auto styles = yyjson_obj_get(root, "styles") ? live_styles(yyjson_obj_get(root, "styles")) : legacy_styles(root);
-        const auto audio = mrt::decode_wav_stereo(request.body, mrt::codec_sample_rate);
+        mrt::WavExtent source;
+        const auto audio = mrt::decode_wav_stereo(request.body, mrt::codec_sample_rate, &source);
         if (audio.size() / 2 > max_frames) throw std::invalid_argument("maximum input is ten minutes");
         mrt_render_request_v1 options{sizeof(options)};
         api_->render_request_init(&options);
@@ -448,6 +449,8 @@ public:
             options.prime_bars = bounded_int(prime, "bars", 0, 32);
             options.beats_per_bar = bounded_int(prime, "beatsPerBar", 4, 32);
             if (auto *bpm = yyjson_obj_get(prime, "bpm")) options.bpm = number(bpm);
+            const mrt::Priming requested{options.bpm, options.prime_bars, options.beats_per_bar};
+            options.prime_bars = mrt::complete_prime_bars(source.frames, source.sample_rate, requested);
         }
         std::vector<mrt_prompt_v1> prompts;
         for (const auto &[text, value] : styles) prompts.push_back({sizeof(mrt_prompt_v1), text.c_str(), value});

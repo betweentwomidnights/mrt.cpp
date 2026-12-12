@@ -19,16 +19,23 @@ inline void validate_priming(const Priming & prime) {
     }
 }
 
-inline std::size_t prime_frames(std::size_t input_frames, unsigned sample_rate, const Priming & prime) {
+inline long double rounded_bar_boundary(unsigned sample_rate, const Priming & prime, unsigned bars) {
+    return std::round(sample_rate * 60.0L * prime.beats_per_bar / prime.bpm * bars);
+}
+
+inline unsigned complete_prime_bars(std::size_t input_frames, unsigned sample_rate, const Priming & prime) {
     validate_priming(prime);
-    if (!prime.bars) return 0;
-    const long double samples_per_bar = sample_rate * 60.0L * prime.beats_per_bar / prime.bpm;
     // Measure complete bars from the source's start and round only the final boundary.
     for (auto bars = prime.bars; bars > 0; --bars) {
-        const auto boundary = std::round(samples_per_bar * bars);
-        if (boundary <= input_frames) return static_cast<std::size_t>(boundary);
+        if (rounded_bar_boundary(sample_rate, prime, bars) <= input_frames) return bars;
     }
     return 0;
+}
+
+inline std::size_t prime_frames(std::size_t input_frames, unsigned sample_rate, const Priming & prime) {
+    const auto bars = complete_prime_bars(input_frames, sample_rate, prime);
+    if (!bars) return 0;
+    return static_cast<std::size_t>(rounded_bar_boundary(sample_rate, prime, bars));
 }
 
 }  // namespace mrt

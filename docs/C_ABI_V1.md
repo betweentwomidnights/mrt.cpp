@@ -2,7 +2,7 @@
 
 Resolve `mrt_get_api(MRT_ABI_VERSION_1)` from `mrt-runtime` and use the returned function table. The API follows the SA3 and Yuey convention of size-tagged structures and explicit initializers. Set each structure's `size` to its allocated byte count before calling its initializer. Runtime-owned results are released with `render_result_free`. The runtime copies context configuration strings and borrows request audio, prompt strings and callback state for the synchronous call. Serialize requests within one context.
 
-`render` accepts finite interleaved mono or stereo float PCM and produces stereo float PCM at 48 kHz. It resamples the source before calculating the musical timeline. `frames` is the output sample count per channel, and `primed_frames` reports the prefix that was actually used. Prefix audio never appears in the result. Prompts are weighted relative to each other. Callers may also supply 12 MusicCoCa style tokens directly. Use `should_cancel` to cancel between model frames and stages. The codec processes each encode or decode stage as one call.
+`render` accepts finite interleaved mono or stereo float PCM and produces stereo float PCM at 48 kHz. It determines which complete priming bars fit at the source sample rate and places the prefix boundary on the resampled timeline. `frames` is the output sample count per channel, and `primed_frames` reports the prefix that was actually used. Prefix audio never appears in the result. Prompts are weighted relative to each other. Callers may also supply 12 MusicCoCa style tokens directly. Use `should_cancel` to cancel between model frames and stages. The codec processes each encode or decode stage as one call.
 
 ## Streaming
 

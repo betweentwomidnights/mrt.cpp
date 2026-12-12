@@ -249,6 +249,8 @@ mrt_status_v1 MRT_CALL render(mrt_context * context, const mrt_render_request_v1
         };
         cancel();
         auto stereo = input_pcm(*request);
+        settings.priming.bars = mrt::complete_prime_bars(static_cast<size_t>(request->input_frames),
+                                                        request->input_sample_rate, settings.priming);
         const auto tokens = style_tokens(*context, *request);
         const auto condition = accompaniment_condition(request->role, tokens);
         const auto rendered = mrt::render_offline(settings, std::move(stereo), condition,
