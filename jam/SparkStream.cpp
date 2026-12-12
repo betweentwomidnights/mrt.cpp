@@ -1,4 +1,5 @@
 #include "SparkStream.h"
+#include "LocalStream.h"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -187,7 +188,7 @@ SparkStream::~SparkStream() {
 bool SparkStream::start(StartOptions options) {
   if (phase() != Phase::stopped && phase() != Phase::failed) return false;
   if (worker_.joinable()) worker_.join();
-  rtt_ = 0;
+  blockTime_ = 0;
   traceEnabled_ = !options.traceCsv.empty();
   phase_ = Phase::connecting;
   worker_ = std::thread(&SparkStream::run, this, options);
@@ -205,13 +206,14 @@ void SparkStream::setStyles(const LivePrompts& prompts) {
   ++styleRevision_;
 }
 
+LivePrompts SparkStream::styles(uint64_t& revision) {
+  std::lock_guard<std::mutex> lock(stylesMutex_);
+  revision = styleRevision_.load();
+  return styles_;
+}
+
 std::string SparkStream::styleJson(uint64_t& revision) {
-  LivePrompts prompts;
-  {
-    std::lock_guard<std::mutex> lock(stylesMutex_);
-    prompts = styles_;
-    revision = styleRevision_.load();
-  }
+  const auto prompts = styles(revision);
   std::string json = "[";
   for (const auto& prompt : prompts) {
     if (prompt.text.empty()) continue;
@@ -232,6 +234,81 @@ std::string SparkStream::message() const {
   std::lock_guard<std::mutex> lock(messageMutex_);
   return message_;
 }
+
+uint32_t SparkStream::beginSession(uint32_t lead) {
+  const auto epoch = ++nextEpoch_;
+  Block stale;
+  while (capture_.pop(stale)) {}
+  lead_ = lead;
+  liveEpoch_ = epoch;
+  auto starting = phase();
+  if (starting == Phase::closing || !phase_.compare_exchange_strong(starting, Phase::live)) return 0;
+  return epoch;
+}
+
+void SparkStream::runLocal(const StartOptions& options, std::ofstream& trace) {
+  const bool timed = trace.is_open();
+  if (timed)
+    trace << "epoch,input_sequence,playback_sequence,capture_to_reply_us,processing_us,"
+             "encode_us,transformer_us,decode_us,filled_with_silence,style_changed\n";
+  try {
+    uint64_t sentStyle = 0;
+    LocalStream engine(options, options.liveStyles ? styles(sentStyle) : LivePrompts{});
+    constexpr auto lead = MRT_STREAM_LEAD_V1;
+    const auto epoch = beginSession(lead);
+    uint32_t sequence = 0;
+    auto process = [&](const Block& input, bool silent, bool changedStyle) {
+      const auto start = nowUs();
+      const auto target = input.sequence + lead;
+      const auto pcm = engine.reply();
+      const auto latest = latestCapture_.load();
+      if ((latest >> 32) != epoch || static_cast<uint32_t>(latest) - input.sequence < lead)
+        playback_.push({epoch, target, pcm});
+      const auto repliedAt = nowUs();
+      mrt_stream_timing_v1 timing{sizeof(timing)};
+      engine.advance(input.pcm, timed ? &timing : nullptr);
+      const auto elapsed = nowUs() - start;
+      blockTime_ = static_cast<int>(elapsed / 100);
+      if (timed) {
+        trace << epoch << ',' << input.sequence << ',' << target << ',';
+        if (!silent) trace << repliedAt - input.capturedAtUs;
+        trace << ',' << elapsed << ',' << timing.encode_us << ',' << timing.generate_us << ','
+              << timing.decode_us << ',' << silent << ',' << changedStyle << '\n';
+      }
+    };
+    Block input;
+    while (epoch && phase() == Phase::live) {
+      if (!capture_.pop(input)) {
+        std::this_thread::sleep_for(1ms);
+        continue;
+      }
+      if (input.epoch != epoch || input.sequence - sequence > UINT32_MAX / 2) continue;
+      // Keep the model and the playout clock aligned when the capture queue loses a block.
+      while (sequence != input.sequence && phase() == Phase::live) process({epoch, sequence++}, true, false);
+      if (phase() != Phase::live) break;
+      if (options.liveStyles && styleRevision_ != sentStyle) engine.setStyles(styles(sentStyle));
+      bool changedStyle = false;
+      if (auto notice = engine.applyStyles()) {
+        changedStyle = notice->empty();
+        std::lock_guard<std::mutex> lock(messageMutex_);
+        message_ = std::move(*notice);
+      }
+      process(input, false, changedStyle);
+      ++sequence;
+    }
+  } catch (const std::exception& error) {
+    {
+      std::lock_guard<std::mutex> lock(messageMutex_);
+      message_ = error.what();
+    }
+    liveEpoch_ = 0;
+    auto state = phase();
+    if ((state == Phase::connecting || state == Phase::live) && phase_.compare_exchange_strong(state, Phase::failed)) return;
+  }
+  liveEpoch_ = 0;
+  phase_ = Phase::stopped;
+}
+
 void SparkStream::run(StartOptions options) {
   {
     std::lock_guard<std::mutex> lock(messageMutex_);
@@ -254,23 +331,23 @@ void SparkStream::run(StartOptions options) {
       phase_ = Phase::failed;
       return;
     }
+  }
+  if (!options.localRuntime.empty()) {
+    runLocal(options, trace);
+    return;
+  }
+  if (timed)
     trace << "epoch,input_sequence,wire_sequence,playback_sequence,client_queue_us,round_trip_us,"
              "spark_queue_us,spark_exchange_us,outside_spark_us,deadline_us,slack_us,"
              "previous_encode_us,previous_transformer_us,previous_decode_us\n";
-  }
   while (phase() != Phase::closing) {
     try {
       Socket socket(options.port);
       uint64_t sentStyle = 0;
       const auto styles = options.liveStyles ? styleJson(sentStyle) : std::string{};
       const auto lead = warmUp(socket, options, styles);
-      const auto epoch = ++nextEpoch_;
-      Block stale;
-      while (capture_.pop(stale)) {}
-      lead_ = lead;
-      liveEpoch_ = epoch;
-      auto starting = phase();
-      if (starting == Phase::closing || !phase_.compare_exchange_strong(starting, Phase::live)) break;
+      const auto epoch = beginSession(lead);
+      if (!epoch) break;
 
       // Keep transmitting in order while earlier blocks are in flight.
       constexpr uint32_t window = 8;
@@ -326,7 +403,7 @@ void SparkStream::run(StartOptions options) {
           const auto sent = request.sentAtUs.load();
           const auto captured = request.capturedAtUs.load();
           const auto elapsed = nowUs() - sent;
-          rtt_ = static_cast<int>(elapsed / 100);
+          blockTime_ = static_cast<int>(elapsed / 100);
           const auto inputSequence = request.inputSequence.load();
           const auto target = inputSequence + lead;
           playback_.push({epoch, target, reply.audio.pcm});

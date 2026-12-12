@@ -9,8 +9,9 @@ set(IPLUG2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/iPlug2" CACHE PATH "iPlug2 so
 set(IPLUG_DEPLOY_PLUGINS OFF CACHE BOOL "" FORCE)
 include("${IPLUG2_DIR}/iPlug2.cmake")
 find_package(iPlug2 REQUIRED)
-add_library(mrt-jam-stream STATIC SparkStream.cpp TakeRecorder.cpp)
+add_library(mrt-jam-stream STATIC SparkStream.cpp LocalStream.cpp TakeRecorder.cpp)
 target_compile_definitions(mrt-jam-stream PRIVATE NOMINMAX)
+target_include_directories(mrt-jam-stream PRIVATE ../include)
 target_link_libraries(mrt-jam-stream PUBLIC winhttp shell32 ole32)
 iplug_add_plugin(MrtJam
   SOURCES MrtJam.cpp MrtJam.h resources/resource.h

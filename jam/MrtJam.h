@@ -15,6 +15,7 @@ private:
   void updateStyleRows(iplug::igraphics::IGraphics& graphics);
   void publishStyles();
   void rollStyle(int row);
+  const std::filesystem::path localRuntime_ = mrtjam::localRuntimeDirectory();
   mrtjam::SparkStream stream_;
   mrtjam::TakeRecorder recorder_;
   mrtjam::LivePrompts prompts_;

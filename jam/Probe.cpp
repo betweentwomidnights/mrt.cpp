@@ -1,10 +1,12 @@
 #include "SparkStream.h"
 #include "TakeRecorder.h"
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <string_view>
 
 using namespace std::chrono_literals;
 using namespace mrtjam;
@@ -13,14 +15,18 @@ int main(int argc, char** argv) {
   const int port = argc > 2 ? std::atoi(argv[2]) : 8765;
   const auto usage = [] {
     std::cerr << "Usage: mrt-jam-probe [seconds] [port] [recording-directory] "
-                 "[--timing-csv file] [--prompt text] [--model base|dnb-lora-10|dnb-lora-full]\n";
+                 "[--timing-csv file] [--prompt text] [--change-prompt text] "
+                 "[--skip-capture index] [--model base|dnb-lora-10|dnb-lora-full]\n";
     return 1;
   };
   if (seconds < 1 || seconds > 3600 || port < 1 || port > 65535) return usage();
 
   StartOptions options;
   options.port = static_cast<uint16_t>(port);
+  options.localRuntime = localRuntimeDirectory();
   LivePrompts prompts;
+  std::string changedPrompt;
+  int skipCapture = -1;
   std::filesystem::path recording;
   for (int i = 3; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -28,6 +34,14 @@ int main(int argc, char** argv) {
     else if (arg == "--prompt" && i + 1 < argc) {
       prompts[0].text = argv[++i];
       options.liveStyles = true;
+    } else if (arg == "--change-prompt" && i + 1 < argc) {
+      changedPrompt = argv[++i];
+      options.liveStyles = true;
+    } else if (arg == "--skip-capture" && i + 1 < argc) {
+      const std::string_view value = argv[++i];
+      const auto end = value.data() + value.size();
+      const auto parsed = std::from_chars(value.data(), end, skipCapture);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || skipCapture < 0 || skipCapture >= seconds * 25) return usage();
     } else if (arg == "--model" && i + 1 < argc) {
       const std::string model = argv[++i];
       if (model == "dnb-lora-10") options.model = 1;
@@ -50,9 +64,13 @@ int main(int argc, char** argv) {
   if (!recording.empty()) recorder.start(recording);
   const auto start = std::chrono::steady_clock::now();
   const auto count = static_cast<uint32_t>(seconds * 25);
-  int replies = 0, nonzero = 0, sessions = 0, noConnection = 0, gaps = 0, peakRtt = 0;
+  int replies = 0, nonzero = 0, sessions = 0, noConnection = 0, gaps = 0, peakTime = 0;
   uint32_t epoch = 0, sequence = 0, lastReplyEpoch = 0, nextReply = 0;
   for (uint32_t index = 0; index < count; ++index) {
+    if (index == count / 2 && !changedPrompt.empty()) {
+      prompts[0].text = changedPrompt;
+      stream.setStyles(prompts);
+    }
     const auto current = stream.epoch();
     if (current != epoch) {
       sequence = 0;
@@ -65,8 +83,8 @@ int main(int argc, char** argv) {
       const auto value = static_cast<int16_t>(2800. * std::sin(tick * .061) * std::exp(-tick / 900.));
       packet.pcm[2 * i] = packet.pcm[2 * i + 1] = value;
     }
-    if (epoch) stream.pushCapture(packet);
-    else ++noConnection;
+    if (!epoch) ++noConnection;
+    else if (static_cast<int>(index) != skipCapture) stream.pushCapture(packet);
     if (!recording.empty()) recorder.append(packet.pcm, nullptr);
     std::this_thread::sleep_until(start + (index + 1) * 40ms);
     Block result;
@@ -81,7 +99,7 @@ int main(int argc, char** argv) {
       ++replies;
       for (const auto sample : result.pcm) if (sample) { ++nonzero; break; }
     }
-    peakRtt = std::max(peakRtt, stream.roundTripTenths());
+    peakTime = std::max(peakTime, stream.blockTimeTenths());
   }
   recorder.finish();
   while (recorder.phase() == TakePhase::saving) std::this_thread::sleep_for(4ms);
@@ -92,7 +110,7 @@ int main(int argc, char** argv) {
   std::cout << replies << " replies, " << nonzero << " non-silent, lead " << stream.lead()
             << ", " << sessions << " connections, " << noConnection << " blocks during reconnect"
             << ", " << gaps << " skipped stale inputs"
-            << ", peak RTT " << peakRtt / 10. << " ms\n";
+            << (options.localRuntime.empty() ? ", peak RTT " : ", peak local tick ") << peakTime / 10. << " ms\n";
   if (stream.phase() == Phase::failed) std::cerr << stream.message() << '\n';
   return stream.phase() == Phase::live && replies > static_cast<int>(count / 2) && nonzero > 0 ? 0 : 3;
 }

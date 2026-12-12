@@ -27,7 +27,7 @@ For Darius, see [offline accompaniment and bar-aligned priming](docs/OFFLINE.md)
 
 ## Jam on Windows
 
-MRT3 Jam is a standalone iPlug2 app for playing through an ASIO interface while the Spark generates accompaniment. It uses the same `mrt-live` service and SSH tunnel as the browser interface below.
+MRT3 Jam is a standalone iPlug2 app for playing through an ASIO interface. By default it uses the same Spark `mrt-live` service and SSH tunnel as the browser interface below.
 
 Build with Visual Studio 2022 and the Desktop development with C++ workload.
 
@@ -44,9 +44,22 @@ Use **+** and **−** to add or remove up to four style rows. Click a field and 
 
 **Dry** adjusts local guitar monitoring. Leave it at zero when using the interface's direct monitor. Start with **Extra delay** at 0 ms and try 40 ms if the missed output counter rises. With a session running, **Record** and **Finish take** save a time-aligned stereo WAV in `Music/MRT3 Jam`. The monitor levels and extra delay affect listening independently of the recording mix. The app reconnects to the Spark after a stream interruption. The same take keeps recording your input, with gaps in the accompaniment until it returns.
 
-The audio callback exchanges timed PCM blocks with `jam/SparkStream`. Keeping inference and the transport off the audio callback leaves room for an embedded engine alongside the Spark server later. `build-jam/Release/mrt-jam-probe.exe` exercises the Spark stream with synthetic audio, without opening an audio device.
+The audio callback exchanges timed PCM blocks with a worker. `build-jam/Release/mrt-jam-probe.exe` exercises the same queues with synthetic audio and runs without an audio device.
 
 For dropout diagnostics, run `build-jam/Release/mrt-jam-probe.exe 60 8765 --timing-csv trace.csv` or set `MRT_JAM_TRACE_DIR` to an existing directory before launching Jam. The traces record durations only. The CSV splits each round trip into Spark queue time, engine exchange, and time outside the Spark bridge. That last value includes both directions of the SSH/WebSocket path and client overhead. The `previous_*` columns report the previous wire block's codec and transformer work because MRT3 sends the audio reply before processing the current input. `slack_us` estimates the deadline at 0 ms extra delay from the capture timestamp. Blocks dropped before transmission appear as gaps in `input_sequence`.
+
+### Run Jam on this computer
+
+To use the embedded runtime, start Jam from a PowerShell session with the following variables. Point `MRT_JAM_LOCAL_RUNTIME` to the extracted Windows standalone runtime archive containing `mrt-runtime.dll`, or to a compatible build directory. Point `MRT_MODELS_DIR` to the base model and SpectroStream GGUFs. Q4_K_M is selected when present. For style prompts, set `MRT_MUSICCOCA` if the resources are outside `resources/musiccoca` under the model directory.
+
+```powershell
+$env:MRT_JAM_LOCAL_RUNTIME = 'C:\mrt-runtime'
+$env:MRT_MODELS_DIR = 'C:\mrt-models'
+$env:MRT_BACKEND = 'CUDA0'
+& .\build-jam\out\MrtJam.exe
+```
+
+Click **Start** in the app. The **Local tick** meter measures inference work per block. To trace local processing, use the same timing options. The local CSV records capture-to-reply time, each inference stage, where silence covered a missing capture block, and when a style edit took effect. Clear `MRT_JAM_LOCAL_RUNTIME` and relaunch to connect to the Spark.
 
 ## Use the browser interface
 

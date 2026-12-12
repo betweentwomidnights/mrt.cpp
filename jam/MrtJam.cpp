@@ -112,7 +112,10 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
     g->AttachControl(new Text(IRECT(24, 16, 540, 55), "MRT3 Jam", title));
     g->AttachControl(new Text(IRECT(24, 59, 545, 87), "", display), kStatus);
     g->AttachControl(new Text(IRECT(24, 94, 545, 117), "", label), kMeter);
-    g->AttachControl(new IVSwitchControl(IRECT(24, 129, 161, 183), kModel, "Checkpoint", style));
+    if (localRuntime_.empty())
+      g->AttachControl(new IVSwitchControl(IRECT(24, 129, 161, 183), kModel, "Checkpoint", style));
+    else
+      g->AttachControl(new Text(IRECT(24, 129, 161, 183), "MRT3 base", display));
     g->AttachControl(new IVSwitchControl(IRECT(169, 129, 278, 183), kGuitarInput, "Guitar input", style));
     g->AttachControl(new IVSwitchControl(IRECT(286, 129, 431, 183), kRole, "Role", style), kRoleControl);
     g->AttachControl(new IVSwitchControl(IRECT(439, 129, 546, 183), kDelay, "Extra delay", style));
@@ -126,10 +129,11 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
       } else if (rateOkay_) {
         publishStyles();
         StartOptions options;
-        options.model = GetParam(kModel)->Int();
+        options.model = localRuntime_.empty() ? GetParam(kModel)->Int() : 0;
         options.role = GetParam(kRole)->Int();
         options.liveStyles = true;
         options.traceCsv = tracePath();
+        options.localRuntime = localRuntime_;
         if (stream_.start(options)) missed_ = 0;
       }
     }, "Start", buttonStyle), kTransport);
@@ -263,20 +267,22 @@ void MrtJam::OnIdle() {
   auto* g = GetUI();
   if (!g) return;
   const auto phase = stream_.phase();
-  const char* status = "Spark at localhost:8765";
+  const bool local = !localRuntime_.empty();
+  const char* status = local ? "Local MRT3" : "Spark at localhost:8765";
   const char* button = "Start";
   if (!rateOkay_) status = "Select 48 kHz in File > Preferences";
-  if (phase == Phase::connecting) { status = "Warming up on Spark..."; button = "Cancel"; }
-  if (phase == Phase::live) { status = "Live on Spark"; button = "Stop"; }
+  if (phase == Phase::connecting) { status = local ? "Warming up local MRT3..." : "Warming up on Spark..."; button = "Cancel"; }
+  if (phase == Phase::live) { status = local ? "Live on this computer" : "Live on Spark"; button = "Stop"; }
   if (phase == Phase::reconnecting) { status = "Reconnecting to Spark..."; button = "Stop"; }
-  if (phase == Phase::closing) status = "Disconnecting...";
+  if (phase == Phase::closing) status = local ? "Stopping..." : "Disconnecting...";
   const auto take = recorder_.phase();
+  const bool showError = phase == Phase::failed || (local && phase == Phase::live);
   const auto error = take == TakePhase::failed ? recorder_.error() :
-                     phase == Phase::failed ? stream_.message() : std::string{};
+                     showError ? stream_.message() : std::string{};
   static_cast<Text*>(g->GetControlWithTag(kStatus))->SetStr(error.empty() ? status : error.c_str());
   char meters[112];
-  std::snprintf(meters, sizeof(meters), "Input %.0f%%     Spark %.1f ms     Missed output blocks %d",
-                inputPeak_.load() * 100, stream_.roundTripTenths() / 10., missed_.load());
+  std::snprintf(meters, sizeof(meters), "Input %.0f%%     %s %.1f ms     Missed output blocks %d",
+                inputPeak_.load() * 100, local ? "Local tick" : "Spark", stream_.blockTimeTenths() / 10., missed_.load());
   static_cast<Text*>(g->GetControlWithTag(kMeter))->SetStr(meters);
   static_cast<IVButtonControl*>(g->GetControlWithTag(kTransport))->SetLabelStr(button);
   g->GetControlWithTag(kTransport)->SetDisabled(!rateOkay_ || phase == Phase::closing);

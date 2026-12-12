@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <iosfwd>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -45,7 +46,10 @@ struct StartOptions {
   int role = 1;
   bool liveStyles = false;
   std::filesystem::path traceCsv;
+  std::filesystem::path localRuntime;
 };
+
+std::filesystem::path localRuntimeDirectory();
 
 class SparkStream {
 public:
@@ -59,17 +63,20 @@ public:
   Phase phase() const { return phase_.load(); }
   uint32_t epoch() const { return phase() == Phase::live ? liveEpoch_.load() : 0; }
   uint32_t lead() const { return lead_.load(); }
-  int roundTripTenths() const { return rtt_.load(); }
+  int blockTimeTenths() const { return blockTime_.load(); }
   std::string message() const;
 private:
   void run(StartOptions options);
+  void runLocal(const StartOptions& options, std::ofstream& trace);
+  uint32_t beginSession(uint32_t lead);
+  LivePrompts styles(uint64_t& revision);
   std::string styleJson(uint64_t& revision);
   BlockQueue capture_, playback_;
   std::atomic<Phase> phase_{Phase::stopped};
   std::atomic<uint64_t> latestCapture_{0};
   std::atomic<bool> traceEnabled_{false};
   std::atomic<uint32_t> liveEpoch_{0}, lead_{0};
-  std::atomic<int> rtt_{0};
+  std::atomic<int> blockTime_{0};
   uint32_t nextEpoch_ = 0;
   std::thread worker_;
   mutable std::mutex messageMutex_;
