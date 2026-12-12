@@ -66,6 +66,22 @@ int main(int argc, char** argv) {
   const auto count = static_cast<uint32_t>(seconds * 25);
   int replies = 0, nonzero = 0, sessions = 0, noConnection = 0, gaps = 0, peakTime = 0;
   uint32_t epoch = 0, sequence = 0, lastReplyEpoch = 0, nextReply = 0;
+  const auto drainPlayback = [&] {
+    Block result;
+    while (stream.popPlayback(result)) {
+      if (result.epoch != lastReplyEpoch) {
+        lastReplyEpoch = result.epoch;
+        nextReply = stream.lead();
+      }
+      if (result.sequence < nextReply) return false;
+      gaps += result.sequence - nextReply;
+      nextReply = result.sequence + 1;
+      ++replies;
+      for (const auto sample : result.pcm) if (sample) { ++nonzero; break; }
+    }
+    peakTime = std::max(peakTime, stream.blockTimeTenths());
+    return true;
+  };
   for (uint32_t index = 0; index < count; ++index) {
     if (index == count / 2 && !changedPrompt.empty()) {
       prompts[0].text = changedPrompt;
@@ -87,19 +103,13 @@ int main(int argc, char** argv) {
     else if (static_cast<int>(index) != skipCapture) stream.pushCapture(packet);
     if (!recording.empty()) recorder.append(packet.pcm, nullptr);
     std::this_thread::sleep_until(start + (index + 1) * 40ms);
-    Block result;
-    while (stream.popPlayback(result)) {
-      if (result.epoch != lastReplyEpoch) {
-        lastReplyEpoch = result.epoch;
-        nextReply = stream.lead();
-      }
-      if (result.sequence < nextReply) return 2;
-      gaps += result.sequence - nextReply;
-      nextReply = result.sequence + 1;
-      ++replies;
-      for (const auto sample : result.pcm) if (sample) { ++nonzero; break; }
-    }
-    peakTime = std::max(peakTime, stream.blockTimeTenths());
+    if (!drainPlayback()) return 2;
+  }
+  // The final reply can arrive after capture stops and still meet its playout deadline.
+  const auto tail = start + (count - 1 + stream.lead()) * 40ms;
+  while (replies < static_cast<int>(count) && stream.phase() == Phase::live && std::chrono::steady_clock::now() < tail) {
+    std::this_thread::sleep_for(1ms);
+    if (!drainPlayback()) return 2;
   }
   recorder.finish();
   while (recorder.phase() == TakePhase::saving) std::this_thread::sleep_for(4ms);
