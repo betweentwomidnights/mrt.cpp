@@ -30,9 +30,18 @@ private:
 };
 
 enum class Phase { stopped, connecting, live, reconnecting, closing, failed };
+constexpr int maxStyles = 4;
+struct LivePrompt {
+  std::string text;
+  int weight = 100;
+};
+using LivePrompts = std::array<LivePrompt, maxStyles>;
+
 struct StartOptions {
   int model = 0;
   uint16_t port = 8765;
+  int role = 1;
+  bool liveStyles = false;
 };
 
 class SparkStream {
@@ -41,6 +50,7 @@ public:
   ~SparkStream();
   bool start(StartOptions options);
   void stop();
+  void setStyles(const LivePrompts& prompts);
   bool popPlayback(Block& block) { return playback_.pop(block); }
   bool pushCapture(const Block& block);
   Phase phase() const { return phase_.load(); }
@@ -50,6 +60,7 @@ public:
   std::string message() const;
 private:
   void run(StartOptions options);
+  std::string styleJson(uint64_t& revision);
   BlockQueue capture_, playback_;
   std::atomic<Phase> phase_{Phase::stopped};
   std::atomic<uint64_t> latestCapture_{0};
@@ -59,5 +70,8 @@ private:
   std::thread worker_;
   mutable std::mutex messageMutex_;
   std::string message_;
+  std::mutex stylesMutex_;
+  LivePrompts styles_;
+  std::atomic<uint64_t> styleRevision_{0};
 };
 }

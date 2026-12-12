@@ -5,19 +5,73 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <random>
+#include <vector>
 
 using namespace iplug;
 using namespace igraphics;
 using namespace mrtjam;
 
 namespace {
-enum Tags { kStatus = 1, kTransport, kRecord, kMeter };
+enum Tags { kStatus = 1, kTransport, kRecord, kMeter, kRoleControl, kAddStyle, kStyleHelp, kFooter, kRows };
+enum RowControl { kPromptField, kWeightKnob, kDice, kRemoveStyle, kRowControls };
 const IColor background{255, 19, 25, 27};
 const IColor panel{255, 31, 40, 43};
 const IColor textColor{255, 237, 243, 238};
 const IColor muted{255, 167, 187, 180};
 const IColor green{255, 169, 237, 173};
 using Text = ITextControl;
+
+int rowTag(int row, RowControl control) { return kRows + row * kRowControls + control; }
+
+class PromptField : public IEditableTextControl {
+public:
+  PromptField(const IText& text, const char* initial, std::function<void(const char*)> change)
+      : IEditableTextControl(IRECT(), initial, text, panel), change_(std::move(change)) {
+    SetTextEntryLength(280);
+    SetTooltip("Type a style, instrument, mood, or genre");
+  }
+
+  void Draw(IGraphics& g) override {
+    g.FillRoundRect(panel, mRECT, 4.f);
+    const auto body = mRECT.GetReducedFromLeft(10).GetReducedFromRight(8);
+    const bool empty = !*GetStr();
+    g.DrawText(mText.WithFGColor(empty ? muted : textColor), empty ? "Type a prompt" : GetStr(), body);
+  }
+
+  void OnMouseDown(float, float, const IMouseMod&) override {
+    GetUI()->CreateTextEntry(*this, mText, mRECT.GetReducedFromLeft(4), GetStr());
+  }
+
+  void OnTextEntryCompletion(const char* str, int) override {
+    SetStr(str);
+    SetDirty(false);
+    change_(str);
+  }
+
+private:
+  std::function<void(const char*)> change_;
+};
+
+class DiceButton : public IVButtonControl {
+public:
+  DiceButton(IActionFunction action, const IVStyle& style)
+      : IVButtonControl(IRECT(), std::move(action), "", style) {
+    SetTooltip("Roll a new style prompt");
+  }
+
+  void Draw(IGraphics& g) override {
+    IVButtonControl::Draw(g);
+    const float x = mRECT.MW(), y = mRECT.MH();
+    const IRECT face(x - 8, y - 8, x + 8, y + 8);
+    g.DrawRoundRect(background, face, 3.f, nullptr, 1.5f);
+    g.FillCircle(background, x, y, 1.3f);
+    for (float dx : {-4.f, 4.f}) {
+      g.FillCircle(background, x + dx, y - 4.f, 1.3f);
+      g.FillCircle(background, x + dx, y + 4.f, 1.3f);
+    }
+  }
+};
 }
 
 MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) {
@@ -26,6 +80,11 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
   GetParam(kDelay)->InitEnum("Playout", 0, {"0 ms", "40 ms"});
   GetParam(kDry)->InitDouble("Dry", 0., 0., 100., 1., "%");
   GetParam(kWet)->InitDouble("Wet", 70., 0., 100., 1., "%");
+  GetParam(kRole)->InitEnum("Role", 1, {"Bass", "Drums", "Other", "Bass + drums", "Bass + other", "Drums + other", "All parts"});
+  for (int i = 0; i < maxStyles; ++i) {
+    const auto name = "Style weight " + std::to_string(i + 1);
+    GetParam(kStyleWeight + i)->InitInt(name.c_str(), 100, 0, 100, "%");
+  }
 
   mMakeGraphicsFunc = [this] { return MakeGraphics(*this, PLUG_WIDTH, PLUG_HEIGHT, PLUG_FPS, GetScaleForScreen(PLUG_WIDTH, PLUG_HEIGHT)); };
   mLayoutFunc = [this](IGraphics* g) {
@@ -41,9 +100,10 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
     g->AttachControl(new Text(IRECT(24, 16, 540, 55), "MRT3 Jam", title));
     g->AttachControl(new Text(IRECT(24, 59, 545, 87), "", display), kStatus);
     g->AttachControl(new Text(IRECT(24, 94, 545, 117), "", label), kMeter);
-    g->AttachControl(new IVSwitchControl(IRECT(24, 129, 204, 183), kModel, "Checkpoint", style));
-    g->AttachControl(new IVSwitchControl(IRECT(214, 129, 390, 183), kGuitarInput, "Guitar input", style));
-    g->AttachControl(new IVSwitchControl(IRECT(400, 129, 546, 183), kDelay, "Extra delay", style));
+    g->AttachControl(new IVSwitchControl(IRECT(24, 129, 161, 183), kModel, "Checkpoint", style));
+    g->AttachControl(new IVSwitchControl(IRECT(169, 129, 278, 183), kGuitarInput, "Guitar input", style));
+    g->AttachControl(new IVSwitchControl(IRECT(286, 129, 431, 183), kRole, "Role", style), kRoleControl);
+    g->AttachControl(new IVSwitchControl(IRECT(439, 129, 546, 183), kDelay, "Extra delay", style));
     g->AttachControl(new IVSliderControl(IRECT(24, 193, 273, 247), kDry, "Dry", sliderStyle, false, EDirection::Horizontal));
     g->AttachControl(new IVSliderControl(IRECT(292, 193, 546, 247), kWet, "Accompaniment", sliderStyle, false, EDirection::Horizontal));
     g->AttachControl(new IVButtonControl(IRECT(24, 259, 273, 309), [this](IControl*) {
@@ -51,16 +111,125 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
       if (state == Phase::live || state == Phase::connecting || state == Phase::reconnecting) {
         recorder_.finish();
         stream_.stop();
-      } else if (rateOkay_ && stream_.start({GetParam(kModel)->Int()})) {
-        missed_ = 0;
+      } else if (rateOkay_) {
+        publishStyles();
+        StartOptions options;
+        options.model = GetParam(kModel)->Int();
+        options.role = GetParam(kRole)->Int();
+        options.liveStyles = true;
+        if (stream_.start(options)) missed_ = 0;
       }
     }, "Start", buttonStyle), kTransport);
     g->AttachControl(new IVButtonControl(IRECT(292, 259, 546, 309), [this](IControl*) {
       if (recorder_.phase() == TakePhase::recording) recorder_.finish();
       else if (stream_.phase() == Phase::live) recorder_.start();
     }, "Record", buttonStyle), kRecord);
-    g->AttachControl(new Text(IRECT(24, 316, 546, 338), "Audio devices in File > Preferences. Takes in Music/MRT3 Jam.", label));
+    g->AttachControl(new Text(IRECT(24, 319, 187, 354), "Style prompts", display.WithSize(19)));
+    g->AttachControl(new Text(IRECT(188, 319, 482, 354), "Relative weights. Empty prompts are skipped.", label), kStyleHelp);
+    g->AttachControl(new IVButtonControl(IRECT(504, 320, 546, 352), [this, g](IControl*) {
+      const auto first = std::find(styleVisible_.begin(), styleVisible_.end(), false);
+      if (first == styleVisible_.end()) return;
+      *first = true;
+      updateStyleRows(*g);
+      publishStyles();
+    }, "+", buttonStyle.WithLabelText(DEFAULT_LABEL_TEXT.WithSize(20).WithFGColor(background))), kAddStyle)
+        ->SetTooltip("Add a style prompt");
+
+    const auto knobStyle = sliderStyle.WithShowLabel(false).WithValueText(DEFAULT_VALUE_TEXT.WithSize(11).WithFGColor(muted));
+    for (int row = 0; row < maxStyles; ++row) {
+      g->AttachControl(new PromptField(display, prompts_[row].text.c_str(), [this, row](const char* text) {
+        prompts_[row].text = text;
+        publishStyles();
+      }), rowTag(row, kPromptField));
+      auto* knob = new IVKnobControl(IRECT(), kStyleWeight + row, "", knobStyle, true);
+      knob->SetActionFunction([this](IControl*) { publishStyles(); });
+      g->AttachControl(knob, rowTag(row, kWeightKnob))->SetTooltip("Relative style weight. Zero mutes this prompt.");
+      g->AttachControl(new DiceButton([this, row](IControl*) { rollStyle(row); }, buttonStyle), rowTag(row, kDice));
+      g->AttachControl(new IVButtonControl(IRECT(), [this, g, row](IControl*) {
+        styleVisible_[row] = false;
+        updateStyleRows(*g);
+        publishStyles();
+      }, "-", buttonStyle.WithLabelText(DEFAULT_LABEL_TEXT.WithSize(20).WithFGColor(background))),
+          rowTag(row, kRemoveStyle))->SetTooltip("Remove this style from the mix");
+    }
+    g->AttachControl(new Text(IRECT(), "Audio devices in File > Preferences. Takes in Music/MRT3 Jam.", label), kFooter);
+    g->EnableTooltips(true);
+    updateStyleRows(*g);
   };
+}
+
+void MrtJam::updateStyleRows(IGraphics& g) {
+  int visible = 0;
+  for (int row = 0; row < maxStyles; ++row) {
+    const float y = 362.f + 55.f * visible;
+    const std::array<IRECT, kRowControls> bounds{{
+      {24, y + 7, 406, y + 44}, {414, y, 458, y + 51},
+      {464, y + 7, 502, y + 44}, {509, y + 7, 546, y + 44}
+    }};
+    for (int control = 0; control < kRowControls; ++control) {
+      auto* element = g.GetControlWithTag(rowTag(row, static_cast<RowControl>(control)));
+      element->Hide(!styleVisible_[row]);
+      if (styleVisible_[row]) element->SetTargetAndDrawRECTs(bounds[control]);
+    }
+    if (styleVisible_[row]) ++visible;
+  }
+  g.GetControlWithTag(kAddStyle)->SetDisabled(visible == maxStyles);
+  static_cast<Text*>(g.GetControlWithTag(kStyleHelp))->SetStr(visible ?
+      "Relative weights. Empty prompts are skipped." : "Add a prompt to steer the accompaniment.");
+  const int height = 392 + 55 * visible;
+  g.GetControlWithTag(kFooter)->SetTargetAndDrawRECTs(IRECT(24, height - 27, 546, height - 7));
+  if (g.Height() != height) g.Resize(PLUG_WIDTH, height, g.GetDrawScale());
+  g.GetControl(0)->SetTargetAndDrawRECTs(g.GetBounds());
+  g.SetAllControlsDirty();
+}
+
+void MrtJam::publishStyles() {
+  LivePrompts active;
+  for (int row = 0; row < maxStyles; ++row) {
+    if (styleVisible_[row]) active[row] = {prompts_[row].text, GetParam(kStyleWeight + row)->Int()};
+  }
+  stream_.setStyles(active);
+}
+
+void MrtJam::rollStyle(int row) {
+  struct Suggestion { int category; int roles; const char* text; };
+  // The dice cycles through instrumentation, mood, and genre for each row.
+  static constexpr Suggestion pool[]{
+    {0, 1, "Round electric bass with syncopated plucks"}, {0, 1, "Deep dub sub-bass"},
+    {0, 1, "Warm upright jazz bass"}, {0, 1, "Rubbery analog synth bass"},
+    {0, 2, "Roomy acoustic kit with ghost snares"}, {0, 2, "Brushed snare and soft ride cymbal"},
+    {0, 2, "Punchy drum machine with tight hats"}, {0, 2, "Hand percussion and shakers"},
+    {0, 4, "Warm Rhodes chords"}, {0, 4, "Airy flute counter-melody"},
+    {0, 4, "Soft analog pads"}, {0, 4, "Muted brass stabs"},
+    {1, 7, "Dreamy and spacious with a soft touch"}, {1, 7, "Dark, driving, and syncopated"},
+    {1, 7, "Laid-back, dusty, and intimate"}, {1, 7, "Bright, playful, and bouncy"},
+    {1, 7, "Loose and warm with a live-room feel"}, {1, 7, "Tense and sparse with lots of space"},
+    {2, 7, "Liquid drum and bass"}, {2, 7, "Broken-beat neo-soul"}, {2, 7, "UK garage two-step"},
+    {2, 7, "Dub reggae"}, {2, 7, "Disco funk"}, {2, 7, "Ambient jazz"}, {2, 7, "Downtempo trip-hop"}
+  };
+  static constexpr int roles[]{1, 2, 4, 3, 5, 6, 7};
+  const auto category = diceCategory_[row];
+  const int role = roles[GetParam(kRole)->Int()];
+  std::vector<const char*> choices;
+  for (const auto& suggestion : pool) {
+    if (suggestion.category != category || !(suggestion.roles & role)) continue;
+    if (std::none_of(prompts_.begin(), prompts_.end(), [&](const LivePrompt& prompt) { return prompt.text == suggestion.text; }))
+      choices.push_back(suggestion.text);
+  }
+  diceCategory_[row] = (category + 1) % 3;
+  if (choices.empty()) {
+    for (const auto& suggestion : pool)
+      if (suggestion.category == category && (suggestion.roles & role) && prompts_[row].text != suggestion.text)
+        choices.push_back(suggestion.text);
+  }
+  if (choices.empty()) return;
+  static std::mt19937 random(std::random_device{}());
+  std::uniform_int_distribution<std::size_t> pick(0, choices.size() - 1);
+  prompts_[row].text = choices[pick(random)];
+  auto* field = static_cast<PromptField*>(GetUI()->GetControlWithTag(rowTag(row, kPromptField)));
+  field->SetStr(prompts_[row].text.c_str());
+  field->SetDirty(false);
+  publishStyles();
 }
 
 void MrtJam::OnReset() {
@@ -90,6 +259,7 @@ void MrtJam::OnIdle() {
   static_cast<Text*>(g->GetControlWithTag(kMeter))->SetStr(meters);
   static_cast<IVButtonControl*>(g->GetControlWithTag(kTransport))->SetLabelStr(button);
   g->GetControlWithTag(kTransport)->SetDisabled(!rateOkay_ || phase == Phase::closing);
+  g->GetControlWithTag(kRoleControl)->SetDisabled(phase != Phase::stopped && phase != Phase::failed);
   const char* recordLabel = "Record";
   if (take == TakePhase::recording) recordLabel = "Finish take";
   if (take == TakePhase::saving) recordLabel = "Saving take...";

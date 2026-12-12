@@ -3,7 +3,7 @@
 #include "SparkStream.h"
 #include "TakeRecorder.h"
 
-enum Params { kModel, kGuitarInput, kDelay, kDry, kWet, kParams };
+enum Params { kModel, kGuitarInput, kDelay, kDry, kWet, kRole, kStyleWeight, kParams = kStyleWeight + mrtjam::maxStyles };
 
 class MrtJam final : public iplug::Plugin {
 public:
@@ -12,8 +12,14 @@ public:
   void OnReset() override;
   void OnIdle() override;
 private:
+  void updateStyleRows(iplug::igraphics::IGraphics& graphics);
+  void publishStyles();
+  void rollStyle(int row);
   mrtjam::SparkStream stream_;
   mrtjam::TakeRecorder recorder_;
+  mrtjam::LivePrompts prompts_;
+  std::array<bool, mrtjam::maxStyles> styleVisible_{true};
+  std::array<int, mrtjam::maxStyles> diceCategory_{};
   mrtjam::Block captured_{};
   std::array<mrtjam::Block, mrtjam::slots> future_{};
   std::atomic<int> missed_{0};

@@ -90,16 +90,38 @@ struct WireBlock {
 };
 static_assert(sizeof(WireBlock) == 7684);
 
-uint32_t warmUp(Socket& socket, int model) {
+std::string quoteJson(const std::string& text) {
+  constexpr char hex[] = "0123456789abcdef";
+  std::string result = "\"";
+  for (unsigned char c : text) {
+    if (c == '"' || c == '\\') result += '\\';
+    if (c < 32) {
+      result += "\\u00";
+      result += hex[c >> 4];
+      result += hex[c & 15];
+    } else result += static_cast<char>(c);
+  }
+  return result + '"';
+}
+
+uint32_t warmUp(Socket& socket, StartOptions options, const std::string& styles) {
   constexpr const char* models[]{"base", "dnb-lora-10", "dnb-lora-full"};
-  auto config = std::string("{\"type\":\"start\",\"role\":\"drums\",\"prompts\":[],\"earlyOutput\":true,\"model\":\"")
-      + models[std::clamp(model, 0, 2)] + "\"}";
+  constexpr const char* roles[]{"bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "bass+drums+other"};
+  auto config = std::string("{\"type\":\"start\",\"prompts\":[],\"earlyOutput\":true,\"model\":\"")
+      + models[std::clamp(options.model, 0, 2)] + "\",\"role\":\"" + roles[std::clamp(options.role, 0, 6)] + '"';
+  if (options.liveStyles) config += ",\"styles\":" + styles;
+  config += '}';
   socket.send(config.data(), config.size(), true);
   for (int i = 0; i < 2; ++i) {
     char reply[2048];
     const auto count = socket.receive(reply, sizeof(reply), true);
     const std::string message(reply, count);
     if (message.find("\"ready\"") != std::string::npos) {
+      if (options.liveStyles) {
+        const auto capability = message.find("\"liveStyles\"");
+        if (capability == std::string::npos || message.find("true", capability) == std::string::npos)
+          throw std::runtime_error("Update the Spark server to use live styles");
+      }
       const auto field = message.find("\"outputLead\"");
       if (field == std::string::npos) break;
       const auto first = message.find_first_of("0123456789", field);
@@ -152,6 +174,30 @@ void SparkStream::stop() {
     if (phase_.compare_exchange_weak(state, Phase::closing)) break;
   }
 }
+void SparkStream::setStyles(const LivePrompts& prompts) {
+  std::lock_guard<std::mutex> lock(stylesMutex_);
+  styles_ = prompts;
+  ++styleRevision_;
+}
+
+std::string SparkStream::styleJson(uint64_t& revision) {
+  LivePrompts prompts;
+  {
+    std::lock_guard<std::mutex> lock(stylesMutex_);
+    prompts = styles_;
+    revision = styleRevision_.load();
+  }
+  std::string json = "[";
+  for (const auto& prompt : prompts) {
+    if (prompt.text.empty()) continue;
+    if (json.size() > 1) json += ',';
+    const auto weight = std::clamp(prompt.weight, 0, 100);
+    const auto decimal = weight == 100 ? "1" : "0." + std::to_string(100 + weight).substr(1);
+    json += "{\"text\":" + quoteJson(prompt.text) + ",\"weight\":" + decimal + '}';
+  }
+  return json + ']';
+}
+
 bool SparkStream::pushCapture(const Block& block) {
   latestCapture_ = (static_cast<uint64_t>(block.epoch) << 32) | block.sequence;
   return capture_.push(block);
@@ -168,7 +214,9 @@ void SparkStream::run(StartOptions options) {
   while (phase() != Phase::closing) {
     try {
       Socket socket(options.port);
-      const auto lead = warmUp(socket, options.model);
+      uint64_t sentStyle = 0;
+      const auto styles = options.liveStyles ? styleJson(sentStyle) : std::string{};
+      const auto lead = warmUp(socket, options, styles);
       const auto epoch = ++nextEpoch_;
       Block stale;
       while (capture_.pop(stale)) {}
@@ -191,8 +239,14 @@ void SparkStream::run(StartOptions options) {
       std::thread sender([&] {
         uint32_t sent = 0;
         Block input;
+        auto nextStyle = Clock::now();
         try {
           while (exchanging && phase() == Phase::live) {
+            if (options.liveStyles && styleRevision_ != sentStyle && Clock::now() >= nextStyle) {
+              auto message = "{\"type\":\"style\",\"styles\":" + styleJson(sentStyle) + '}';
+              socket.send(message.data(), message.size(), true);
+              nextStyle = Clock::now() + 80ms;
+            }
             if (sent - received.load() >= window || !capture_.pop(input)) {
               std::this_thread::sleep_for(1ms);
               continue;

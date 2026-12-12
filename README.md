@@ -36,7 +36,9 @@ cmake --build build-jam --config Release
 & .\build-jam\out\MrtJam.exe
 ```
 
-Under **File > Preferences**, choose ASIO, your interface, and 48 kHz. For a guitar plugged into the Focusrite's second jack, keep **Guitar input** on **Input 2**. The app streams that channel to the Spark and plays the drum accompaniment. Pick **MRT3 base** or one of the LoRA checkpoints configured on the server, then click **Start**. The app uses audio conditioning with an empty style prompt.
+Under **File > Preferences**, choose ASIO, your interface, and 48 kHz. For a guitar plugged into the Focusrite's second jack, keep **Guitar input** on **Input 2**. Pick a checkpoint and the accompaniment **Role**, then click **Start**. **Drums** is the default. Try short prompts such as `roomy acoustic drums`, `liquid drum and bass`, or `laid-back and dusty`. For something like `warm Rhodes chords`, pick **Other** or a role that includes it.
+
+Use **+** and **−** to add or remove up to four style rows. Click a field and press Enter to submit text, or use its dice to cycle through instrument, mood, and genre suggestions. Turn the knobs to morph between styles during a take. Weights are relative, so a single prompt is active at any positive setting. Empty rows and zero weights are skipped. Prompt edits apply in the background while the Spark keeps streaming. Run the server from this revision to use the new controls.
 
 **Dry** adjusts local guitar monitoring. Leave it at zero when using the interface's direct monitor. Start with **Extra delay** at 0 ms and try 40 ms if the missed output counter rises. With a session running, **Record** and **Finish take** save a time-aligned stereo WAV in `Music/MRT3 Jam`. The monitor levels and extra delay affect listening independently of the recording mix. The app reconnects to the Spark after a stream interruption. The same take keeps recording your input, with gaps in the accompaniment until it returns.
 
