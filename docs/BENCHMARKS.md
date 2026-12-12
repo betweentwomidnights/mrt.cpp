@@ -31,6 +31,8 @@ The offline WAV path rendered 16 seconds of stereo PCM in 35.97 seconds of wall 
 
 A native Windows CUDA 12.8 build using Q4_K_M and the F32 codec ran the streaming C ABI with a looped 84 BPM guitar take at 25 blocks per second. All 1,500 calls completed before the next 40 ms tick. Full block processing took 26.29 ms p50, 29.78 ms p95, and 34.75 ms at peak. The run included a style change halfway through and excluded model load and warm-up. It measured inference on a fixed schedule, with device and transport timing outside the test.
 
+Two tests ran the standalone Jam app on Focusrite USB ASIO at 48 kHz with a 256-sample buffer and 0 ms extra delay. The input was quiet and both monitor levels were muted for the tests. Embedded CUDA processed 1,802 blocks with no missed output blocks, 26.99 ms p95 processing, and a 30.40 ms maximum. The gary4local-managed Vulkan session ran 1,814 blocks with no missed output blocks. Its largest round trip was 89.15 ms, including 88.89 ms in the server queue. Three preceding inference ticks took roughly 67 ms each, as both codec stages slowed while transformer time stayed near 19.5 ms.
+
 ## Reproduce the transformer timings
 
 Convert FP16 and Q8_0 GGUF files with `tools/convert-mrt3.py --outtype f16` or `--outtype q8_0`. The converter retains F32 embeddings, norms, biases and attention sinks.
