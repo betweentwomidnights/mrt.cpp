@@ -44,10 +44,13 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def source(dest, repo, version, revision):
+def source(dest, repo, version, revision, sparse=()):
     if not dest.exists():
+        options = ['--filter=blob:none', '--sparse'] if sparse else []
         run('git', 'clone', '--depth', '1', '--branch', version,
-            f'https://github.com/{repo}.git', dest)
+            *options, f'https://github.com/{repo}.git', dest)
+        if sparse:
+            run('git', '-C', dest, 'sparse-checkout', 'set', *sparse)
     if output('git', '-C', dest, 'rev-parse', 'HEAD') != revision or output(
             'git', '-C', dest, 'status', '--porcelain'):
         raise RuntimeError(f'{dest} must be clean at {revision}')
@@ -57,7 +60,7 @@ def dependencies(deps, arch, jobs):
     lite = deps / 'litert'
     spm = deps / 'sentencepiece'
     spm_build = deps / 'sentencepiece-build'
-    source(lite, 'google-ai-edge/LiteRT', 'v2.4.1', LITERT_REVISION)
+    source(lite, 'google-ai-edge/LiteRT', 'v2.4.1', LITERT_REVISION, ('litert/c', 'litert/build_common'))
     source(spm, 'google/sentencepiece', 'v0.2.1', SPM_REVISION)
     path, digest = WHEELS[arch]
     wheel = deps / f'ai_edge_litert-2.4.1-cp311-cp311-manylinux_2_27_{arch}.whl'

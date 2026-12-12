@@ -4,7 +4,7 @@ Magenta RealTime 3 inference in C++ and GGML. The FP32 transformer runs on CPU a
 
 The first target is the NVIDIA DGX Spark (GB10, compute capability 12.1). GGML is pinned to the revision used by the sibling sa3.cpp checkout on the Spark. The port follows the [MRT3 v3.0.0 release](https://github.com/magenta/magenta-realtime/tree/v3.0.0), including its inference-time temporal attention weights.
 
-Train accompaniment LoRAs from synchronized stems and merge them into the GGUF used by the native engine. [LoRA training guide](docs/LORA.md)
+The experimental [LoRA training guide](docs/LORA.md) covers synchronized stems and checkpoint merging. For accompaniment, use the base checkpoint while the training recipe is under evaluation.
 
 ## Build on the Spark
 
@@ -22,6 +22,8 @@ cmake --build build-cuda -j 4
 The depth decoder keeps one GGML graph per RVQ level so CUDA can replay it across frames. Set `GGML_CUDA_DISABLE_GRAPHS=1` before launch to measure direct dispatch with the same build.
 
 For Vulkan, install Vulkan development headers, `glslc`, and the SPIR-V Headers CMake package, then configure with `-DMRT_VULKAN=ON`. Select `--backend vulkan` at runtime. See [the benchmark and profiling commands](docs/BENCHMARKS.md).
+
+For Darius, see [offline accompaniment and bar-aligned priming](docs/OFFLINE.md), the [native server and C ABI](docs/C_ABI_V1.md), and [runtime packages](docs/DISTRIBUTION.md).
 
 ## Jam on Windows
 
@@ -93,7 +95,7 @@ python tools/convert-mrt3.py models/mrt3_base.safetensors models/magenta-realtim
 python tools/convert-spectrostream.py models/mrt3_base.safetensors models/spectrostream-mrt3-F32.gguf
 ```
 
-Add `--outtype f16` or `--outtype q8_0` to the transformer converter for smaller projection weights. SpectroStream uses the FP32 codec GGUF in each case.
+Add `--outtype f16` or `--outtype q8_0` to the transformer converter for smaller projection weights. For `--outtype q4_k_m`, pass the shared GGML base library from this checkout with `--ggml-base`. Q4_K_M is the native server's first choice when the file is named `magenta-realtime-3-base-Q4_K_M.gguf`. SpectroStream uses the FP32 codec GGUF in each case.
 
 The official model terms and weights are available from [Google DeepMind's model card](https://github.com/magenta/magenta-realtime/blob/v3.0.0/MODEL-MRT3.md).
 

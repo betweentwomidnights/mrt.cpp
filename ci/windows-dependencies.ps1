@@ -6,16 +6,21 @@ $PSNativeCommandUseErrorActionPreference = $true
 $Directory = [IO.Path]::GetFullPath($Directory)
 New-Item -ItemType Directory -Force $Directory | Out-Null
 
-function Get-Source($url, $tag, $commit, $destination) {
+function Get-Source($url, $tag, $commit, $destination, $sparsePaths) {
     if (!(Test-Path -LiteralPath $destination)) {
-        git clone --depth 1 --branch $tag $url $destination
+        if ($sparsePaths) {
+            git clone --depth 1 --branch $tag --filter=blob:none --sparse $url $destination
+            git -C $destination sparse-checkout set @sparsePaths
+        } else {
+            git clone --depth 1 --branch $tag $url $destination
+        }
     }
     if ((git -C $destination rev-parse HEAD) -ne $commit) { throw "Unexpected source revision at $destination" }
 }
 
 $lite = Join-Path $Directory 'litert'
 $spm = Join-Path $Directory 'sentencepiece'
-Get-Source 'https://github.com/google-ai-edge/LiteRT.git' 'v2.4.1' '28e1e805d5abc7ecd1951f8cf0fbde739cd6f709' $lite
+Get-Source 'https://github.com/google-ai-edge/LiteRT.git' 'v2.4.1' '28e1e805d5abc7ecd1951f8cf0fbde739cd6f709' $lite @('litert/c','litert/build_common')
 Get-Source 'https://github.com/google/sentencepiece.git' 'v0.2.1' '31646a467d2051eb904e0b45de3a73e91fe1c1e3' $spm
 
 $wheel = Join-Path $Directory 'ai_edge_litert-2.4.1-cp311-cp311-win_amd64.whl'
