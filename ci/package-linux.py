@@ -116,15 +116,18 @@ def main():
     jobs = str(args.jobs)
     lite, litert, spm, static_spm = dependencies(deps, arch, jobs)
     binary = build / 'bin'
+    binary.mkdir(parents=True, exist_ok=True)
+    # The ABI test links against libmrt-runtime, whose LiteRT dependency is
+    # resolved relative to that shared library even during linking.
+    litert = Path(shutil.copy2(litert, binary))
     run('cmake', '-S', ROOT, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
         '-DBUILD_SHARED_LIBS=ON', '-DGGML_NATIVE=OFF', '-DGGML_BACKEND_DL=ON',
-        '-DGGML_CPU_ALL_VARIANTS=ON', '-DMRT_VULKAN=ON', '-DMRT_CUDA=OFF',
+        '-DGGML_CPU_ALL_VARIANTS=ON', '-DMRT_VULKAN=ON', '-DMRT_CUDA=OFF', '-DGGML_CUDA=OFF',
         '-DMRT_MUSICCOCA=ON', '-DMRT_BUILD_TESTS=ON', '-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON',
         '-DCMAKE_INSTALL_RPATH=$ORIGIN', f'-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={binary}',
         f'-DMRT_LITERT_INCLUDE_DIR={lite}', f'-DMRT_LITERT_LIBRARY={litert}',
         f'-DMRT_SENTENCEPIECE_INCLUDE_DIR={spm / "src"}', f'-DMRT_SENTENCEPIECE_LIBRARY={static_spm}')
     run('cmake', '--build', build, '--parallel', jobs)
-    shutil.copy2(litert, binary)
     run('ctest', '--test-dir', build, '--output-on-failure')
     version = 'v' + output(binary / 'darius-server', '--version')
     if args.tag and version != args.tag:
