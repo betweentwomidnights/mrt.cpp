@@ -1,6 +1,7 @@
 #pragma once
 #include "IPlug_include_in_plug_hdr.h"
 #include "SparkStream.h"
+#include "TakeRecorder.h"
 
 enum Params { kModel, kGuitarInput, kDelay, kDry, kWet, kParams };
 
@@ -12,6 +13,7 @@ public:
   void OnIdle() override;
 private:
   mrtjam::SparkStream stream_;
+  mrtjam::TakeRecorder recorder_;
   mrtjam::Block captured_{};
   std::array<mrtjam::Block, mrtjam::slots> future_{};
   std::atomic<int> missed_{0};
@@ -20,5 +22,6 @@ private:
   uint32_t epoch_ = 0;
   uint32_t sequence_ = 0;
   int offset_ = 0;
+  bool recordingBlock_ = false;
   const mrtjam::Block* playing_ = nullptr;
 };

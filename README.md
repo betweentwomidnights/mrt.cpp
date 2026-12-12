@@ -38,7 +38,7 @@ cmake --build build-jam --config Release
 
 Under **File > Preferences**, choose ASIO, your interface, and 48 kHz. For a guitar plugged into the Focusrite's second jack, keep **Guitar input** on **Input 2**. The app streams that channel to the Spark and plays the drum accompaniment. Pick **MRT3 base** or one of the LoRA checkpoints configured on the server, then click **Start**. The app uses audio conditioning with an empty style prompt.
 
-**Dry** adjusts local guitar monitoring. Leave it at zero when using the interface's direct monitor. Start with **Extra delay** at 0 ms and try 40 ms if the missed output counter rises. With a session running, **Record** and **Finish take** save a time-aligned stereo WAV in `Music/MRT3 Jam`. The monitor levels and extra delay affect listening independently of the recording mix.
+**Dry** adjusts local guitar monitoring. Leave it at zero when using the interface's direct monitor. Start with **Extra delay** at 0 ms and try 40 ms if the missed output counter rises. With a session running, **Record** and **Finish take** save a time-aligned stereo WAV in `Music/MRT3 Jam`. The monitor levels and extra delay affect listening independently of the recording mix. The app reconnects to the Spark after a stream interruption. The same take keeps recording your input, with gaps in the accompaniment until it returns.
 
 The audio callback exchanges timed PCM blocks with `jam/SparkStream`. Keeping inference and the transport off the audio callback leaves room for an embedded engine alongside the Spark server later. `build-jam/Release/mrt-jam-probe.exe` exercises the Spark stream with synthetic audio, without opening an audio device.
 

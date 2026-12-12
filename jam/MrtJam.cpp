@@ -48,17 +48,23 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
     g->AttachControl(new IVSliderControl(IRECT(292, 193, 546, 247), kWet, "Accompaniment", sliderStyle, false, EDirection::Horizontal));
     g->AttachControl(new IVButtonControl(IRECT(24, 259, 273, 309), [this](IControl*) {
       const auto state = stream_.phase();
-      if (state == Phase::live || state == Phase::connecting) stream_.stop();
-      else if (rateOkay_) stream_.start({GetParam(kModel)->Int()});
+      if (state == Phase::live || state == Phase::connecting || state == Phase::reconnecting) {
+        recorder_.finish();
+        stream_.stop();
+      } else if (rateOkay_ && stream_.start({GetParam(kModel)->Int()})) {
+        missed_ = 0;
+      }
     }, "Start", buttonStyle), kTransport);
     g->AttachControl(new IVButtonControl(IRECT(292, 259, 546, 309), [this](IControl*) {
-      if (stream_.phase() == Phase::live) stream_.setRecording(!stream_.recordRequested());
+      if (recorder_.phase() == TakePhase::recording) recorder_.finish();
+      else if (stream_.phase() == Phase::live) recorder_.start();
     }, "Record", buttonStyle), kRecord);
     g->AttachControl(new Text(IRECT(24, 316, 546, 338), "Audio devices in File > Preferences. Takes in Music/MRT3 Jam.", label));
   };
 }
 
 void MrtJam::OnReset() {
+  recorder_.finish();
   stream_.stop();
   rateOkay_ = std::abs(GetSampleRate() - sampleRate) < 1.;
 }
@@ -72,8 +78,11 @@ void MrtJam::OnIdle() {
   if (!rateOkay_) status = "Select 48 kHz in File > Preferences";
   if (phase == Phase::connecting) { status = "Warming up on Spark..."; button = "Cancel"; }
   if (phase == Phase::live) { status = "Live on Spark"; button = "Stop"; }
+  if (phase == Phase::reconnecting) { status = "Reconnecting to Spark..."; button = "Stop"; }
   if (phase == Phase::closing) status = "Disconnecting...";
-  const auto error = phase == Phase::failed ? stream_.message() : std::string{};
+  const auto take = recorder_.phase();
+  const auto error = take == TakePhase::failed ? recorder_.error() :
+                     phase == Phase::failed ? stream_.message() : std::string{};
   static_cast<Text*>(g->GetControlWithTag(kStatus))->SetStr(error.empty() ? status : error.c_str());
   char meters[112];
   std::snprintf(meters, sizeof(meters), "Input %.0f%%     Spark %.1f ms     Missed output blocks %d",
@@ -81,20 +90,16 @@ void MrtJam::OnIdle() {
   static_cast<Text*>(g->GetControlWithTag(kMeter))->SetStr(meters);
   static_cast<IVButtonControl*>(g->GetControlWithTag(kTransport))->SetLabelStr(button);
   g->GetControlWithTag(kTransport)->SetDisabled(!rateOkay_ || phase == Phase::closing);
-  static_cast<IVButtonControl*>(g->GetControlWithTag(kRecord))->SetLabelStr(
-      stream_.recordRequested() ? "Finish take" : "Record");
-  g->GetControlWithTag(kRecord)->SetDisabled(phase != Phase::live);
+  const char* recordLabel = "Record";
+  if (take == TakePhase::recording) recordLabel = "Finish take";
+  if (take == TakePhase::saving) recordLabel = "Saving take...";
+  static_cast<IVButtonControl*>(g->GetControlWithTag(kRecord))->SetLabelStr(recordLabel);
+  g->GetControlWithTag(kRecord)->SetDisabled(take == TakePhase::saving ||
+      (take != TakePhase::recording && phase != Phase::live));
 }
 
 void MrtJam::ProcessBlock(sample** inputs, sample** outputs, int frames) {
   const auto epoch = stream_.epoch();
-  if (epoch != epoch_) {
-    epoch_ = epoch;
-    sequence_ = 0;
-    offset_ = 0;
-    playing_ = nullptr;
-    if (epoch) missed_ = 0;
-  }
   Block received;
   while (stream_.popPlayback(received)) {
     if (epoch && received.epoch == epoch)
@@ -112,9 +117,14 @@ void MrtJam::ProcessBlock(sample** inputs, sample** outputs, int frames) {
     if (source == 0) right = left;
     if (source == 1) left = right;
     peak = std::max(peak, static_cast<float>(std::max(std::abs(left), std::abs(right))));
-    if (epoch && offset_ == 0) {
+    if (offset_ == 0) {
+      if (epoch != epoch_) {
+        epoch_ = epoch;
+        sequence_ = 0;
+      }
+      recordingBlock_ = recorder_.phase() == TakePhase::recording;
       playing_ = nullptr;
-      if (sequence_ >= delay) {
+      if (epoch_ && sequence_ >= delay) {
         const auto target = sequence_ - delay;
         const auto& candidate = future_[target % slots];
         if (candidate.epoch == epoch && candidate.sequence == target) playing_ = &candidate;
@@ -126,15 +136,23 @@ void MrtJam::ProcessBlock(sample** inputs, sample** outputs, int frames) {
     const double wetRight = playing_ ? playing_->pcm[at + 1] / 32768. : 0.;
     outputs[0][i] = std::clamp(dry * left + wet * wetLeft, -1., 1.);
     outputs[1][i] = std::clamp(dry * right + wet * wetRight, -1., 1.);
-    if (epoch) {
+    if (epoch_ || recordingBlock_) {
       captured_.pcm[at] = static_cast<int16_t>(32767. * std::clamp<double>(left, -1., 1.));
       captured_.pcm[at + 1] = static_cast<int16_t>(32767. * std::clamp<double>(right, -1., 1.));
-      if (++offset_ == framesPerPacket) {
-        captured_.epoch = epoch;
+    }
+    if (++offset_ == framesPerPacket) {
+      if (recordingBlock_) {
+        // Match the guitar's timeline and give accompaniment the duration of this block to arrive.
+        const auto& aligned = future_[sequence_ % slots];
+        const bool matched = epoch_ && aligned.epoch == epoch_ && aligned.sequence == sequence_;
+        recorder_.append(captured_.pcm, matched ? &aligned.pcm : nullptr);
+      }
+      if (epoch_ && epoch_ == epoch) {
+        captured_.epoch = epoch_;
         captured_.sequence = sequence_++;
         stream_.pushCapture(captured_);
-        offset_ = 0;
       }
+      offset_ = 0;
     }
   }
   inputPeak_ = peak;

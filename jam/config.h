@@ -1,8 +1,8 @@
 #pragma once
 #define PLUG_NAME "MRT3 Jam"
 #define PLUG_MFR "Between Two Midnights"
-#define PLUG_VERSION_HEX 0x00000100
-#define PLUG_VERSION_STR "0.1.0"
+#define PLUG_VERSION_HEX 0x00000200
+#define PLUG_VERSION_STR "0.2.0"
 #define PLUG_UNIQUE_ID 'MrtJ'
 #define PLUG_MFR_ID 'BtMn'
 #define PLUG_URL_STR "https://github.com/betweentwomidnights/mrt.cpp"

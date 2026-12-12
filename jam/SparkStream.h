@@ -29,9 +29,10 @@ private:
   std::atomic<unsigned> read_{0}, write_{0};
 };
 
-enum class Phase { stopped, connecting, live, closing, failed };
+enum class Phase { stopped, connecting, live, reconnecting, closing, failed };
 struct StartOptions {
   int model = 0;
+  uint16_t port = 8765;
 };
 
 class SparkStream {
@@ -40,8 +41,6 @@ public:
   ~SparkStream();
   bool start(StartOptions options);
   void stop();
-  void setRecording(bool value) { recordRequested_.store(value); }
-  bool recordRequested() const { return recordRequested_.load(); }
   bool popPlayback(Block& block) { return playback_.pop(block); }
   bool pushCapture(const Block& block);
   Phase phase() const { return phase_.load(); }
@@ -50,10 +49,10 @@ public:
   int roundTripTenths() const { return rtt_.load(); }
   std::string message() const;
 private:
-  void run(StartOptions options, uint32_t epoch);
+  void run(StartOptions options);
   BlockQueue capture_, playback_;
   std::atomic<Phase> phase_{Phase::stopped};
-  std::atomic<bool> recordRequested_{false}, overflow_{false};
+  std::atomic<uint64_t> latestCapture_{0};
   std::atomic<uint32_t> liveEpoch_{0}, lead_{0};
   std::atomic<int> rtt_{0};
   uint32_t nextEpoch_ = 0;

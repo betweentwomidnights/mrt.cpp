@@ -2,14 +2,11 @@
 
 #include <windows.h>
 #include <winhttp.h>
-#include <shlobj.h>
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
+#include <exception>
 #include <stdexcept>
 
 using namespace std::chrono_literals;
@@ -27,21 +24,22 @@ struct HttpHandle {
 
 class Socket {
 public:
-  Socket() {
-    session_.value = WinHttpOpen(L"MRT3 Jam/0.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+  explicit Socket(uint16_t port) {
+    session_.value = WinHttpOpen(L"MRT3 Jam", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                 nullptr, nullptr, 0);
     if (!session_.value) fail("Open WinHTTP", GetLastError());
     WinHttpSetTimeouts(session_.value, 3000, 3000, 3000, 10000);
-    connection_.value = WinHttpConnect(session_.value, L"127.0.0.1", 8765, 0);
+    connection_.value = WinHttpConnect(session_.value, L"127.0.0.1", port, 0);
     if (!connection_.value) fail("Open Spark tunnel", GetLastError());
     HttpHandle request{WinHttpOpenRequest(connection_.value, L"GET", L"/stream", nullptr,
                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0)};
+    const auto origin = L"Origin: http://127.0.0.1:" + std::to_wstring(port) + L"\r\n";
     if (!request.value ||
         !WinHttpSetOption(request.value, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) ||
-        !WinHttpSendRequest(request.value, L"Origin: http://127.0.0.1:8765\r\n", static_cast<DWORD>(-1),
+        !WinHttpSendRequest(request.value, origin.c_str(), static_cast<DWORD>(-1),
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.value, nullptr))
-      fail("Reach Spark on localhost:8765", GetLastError());
+      fail("Reach the Spark tunnel", GetLastError());
     DWORD status = 0, size = sizeof(status);
     if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
@@ -49,6 +47,10 @@ public:
     if (status != 101) fail("Spark rejected the upgrade", status);
     socket_.value = WinHttpWebSocketCompleteUpgrade(request.value, 0);
     if (!socket_.value) fail("Upgrade Spark socket", GetLastError());
+  }
+
+  void shutdown() {
+    WinHttpWebSocketShutdown(socket_.value, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
   }
 
   void send(void* data, size_t bytes, bool text) {
@@ -87,59 +89,6 @@ struct WireBlock {
   StereoPacket pcm;
 };
 static_assert(sizeof(WireBlock) == 7684);
-
-class Take {
-public:
-  void open() {
-    PWSTR music = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_Music, KF_FLAG_DEFAULT, nullptr, &music)))
-      throw std::runtime_error("Could not find your Music folder");
-    const std::filesystem::path directory = std::filesystem::path(music) / L"MRT3 Jam";
-    CoTaskMemFree(music);
-    std::filesystem::create_directories(directory);
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
-    wchar_t filename[90]{};
-    swprintf_s(filename, L"Take-%04d%02d%02d-%02d%02d%02d-%03d.wav",
-               now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
-    file_.open(directory / filename, std::ios::binary | std::ios::trunc);
-    if (!file_) throw std::runtime_error("Could not open a WAV in Music/MRT3 Jam");
-    bytes_ = 0;
-    file_.write("RIFF", 4);
-    value<uint32_t>(36);
-    file_.write("WAVEfmt ", 8);
-    value<uint32_t>(16);
-    value<uint16_t>(1);
-    value<uint16_t>(2);
-    value<uint32_t>(sampleRate);
-    value<uint32_t>(sampleRate * 4);
-    value<uint16_t>(4);
-    value<uint16_t>(16);
-    file_.write("data", 4);
-    value<uint32_t>(0);
-  }
-  void append(const StereoPacket& dry, const StereoPacket& wet) {
-    StereoPacket mix;
-    for (int i = 0; i < samplesPerPacket; ++i)
-      mix[i] = static_cast<int16_t>((static_cast<int>(dry[i]) + wet[i]) / 2);
-    file_.write(reinterpret_cast<const char*>(mix.data()), sizeof(mix));
-    bytes_ += sizeof(mix);
-    if (!file_) throw std::runtime_error("Recording write failed");
-  }
-  ~Take() { close(); }
-  void close() {
-    if (!file_.is_open()) return;
-    file_.seekp(4);
-    value<uint32_t>(36 + bytes_);
-    file_.seekp(40);
-    value<uint32_t>(bytes_);
-    file_.close();
-  }
-private:
-  template<class T> void value(T v) { file_.write(reinterpret_cast<const char*>(&v), sizeof(v)); }
-  std::ofstream file_;
-  uint32_t bytes_ = 0;
-};
 
 uint32_t warmUp(Socket& socket, int model) {
   constexpr const char* models[]{"base", "dnb-lora-10", "dnb-lora-full"};
@@ -192,80 +141,113 @@ SparkStream::~SparkStream() {
 bool SparkStream::start(StartOptions options) {
   if (phase() != Phase::stopped && phase() != Phase::failed) return false;
   if (worker_.joinable()) worker_.join();
-  overflow_ = false;
   rtt_ = 0;
   phase_ = Phase::connecting;
-  worker_ = std::thread(&SparkStream::run, this, options, ++nextEpoch_);
+  worker_ = std::thread(&SparkStream::run, this, options);
   return true;
 }
 void SparkStream::stop() {
   auto state = phase();
-  while (state == Phase::live || state == Phase::connecting) {
+  while (state == Phase::live || state == Phase::connecting || state == Phase::reconnecting) {
     if (phase_.compare_exchange_weak(state, Phase::closing)) break;
   }
-  recordRequested_ = false;
 }
 bool SparkStream::pushCapture(const Block& block) {
-  if (capture_.push(block)) return true;
-  overflow_ = true;
-  return false;
+  latestCapture_ = (static_cast<uint64_t>(block.epoch) << 32) | block.sequence;
+  return capture_.push(block);
 }
 std::string SparkStream::message() const {
   std::lock_guard<std::mutex> lock(messageMutex_);
   return message_;
 }
-void SparkStream::run(StartOptions options, uint32_t epoch) {
-  bool error = false;
+void SparkStream::run(StartOptions options) {
   {
     std::lock_guard<std::mutex> lock(messageMutex_);
     message_.clear();
   }
-  try {
-    Socket socket;
-    const auto lead = warmUp(socket, options.model);
-    lead_.store(lead);
-    liveEpoch_.store(epoch);
-    auto starting = Phase::connecting;
-    phase_.compare_exchange_strong(starting, Phase::live);
-    Take take;
-    bool recording = false;
-    std::array<StereoPacket, slots> alignedWet{};
-    Block input;
-    while (phase() == Phase::live) {
-      if (overflow_) throw std::runtime_error("Audio capture outran the Spark. Restart to resync.");
-      if (!capture_.pop(input)) {
-        std::this_thread::sleep_for(1ms);
-        continue;
+  while (phase() != Phase::closing) {
+    try {
+      Socket socket(options.port);
+      const auto lead = warmUp(socket, options.model);
+      const auto epoch = ++nextEpoch_;
+      Block stale;
+      while (capture_.pop(stale)) {}
+      lead_ = lead;
+      liveEpoch_ = epoch;
+      auto starting = phase();
+      if (starting == Phase::closing || !phase_.compare_exchange_strong(starting, Phase::live)) break;
+
+      // Keep transmitting in order while earlier blocks are in flight.
+      using Clock = std::chrono::steady_clock;
+      constexpr uint32_t window = 8;
+      struct Pending {
+        std::atomic<Clock::duration::rep> sentAt{0};
+        std::atomic<uint32_t> inputSequence{0};
+      };
+      std::array<Pending, window> pending;
+      std::atomic<uint32_t> received{0};
+      std::atomic<bool> exchanging{true};
+      std::exception_ptr sendError, receiveError;
+      std::thread sender([&] {
+        uint32_t sent = 0;
+        Block input;
+        try {
+          while (exchanging && phase() == Phase::live) {
+            if (sent - received.load() >= window || !capture_.pop(input)) {
+              std::this_thread::sleep_for(1ms);
+              continue;
+            }
+            if (input.epoch != epoch) continue;
+            // Catch up after a stall without tearing down MRT3 or shifting its output timeline.
+            const auto latest = latestCapture_.load();
+            if ((latest >> 32) == epoch && static_cast<uint32_t>(latest) - input.sequence > 2) continue;
+            WireBlock wire{sent, input.pcm};
+            pending[sent % window].inputSequence = input.sequence;
+            pending[sent % window].sentAt = Clock::now().time_since_epoch().count();
+            socket.send(&wire, sizeof(wire), false);
+            ++sent;
+          }
+        } catch (...) {
+          sendError = std::current_exception();
+        }
+        socket.shutdown();
+      });
+
+      uint32_t sequence = 0;
+      try {
+        while (phase() == Phase::live) {
+          WireBlock wire;
+          if (socket.receive(&wire, sizeof(wire), false) != sizeof(wire) || wire.sequence != sequence)
+            throw std::runtime_error("Spark returned an out-of-sequence audio block");
+          const auto& request = pending[sequence % window];
+          const auto sent = Clock::duration(request.sentAt.load());
+          const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+              Clock::now().time_since_epoch() - sent).count();
+          rtt_ = static_cast<int>(elapsed / 100);
+          playback_.push({epoch, request.inputSequence.load() + lead, wire.pcm});
+          received.store(++sequence);
+        }
+      } catch (...) {
+        receiveError = std::current_exception();
       }
-      if (input.epoch != epoch) continue;
-      const bool requested = recordRequested_.load();
-      if (requested != recording) {
-        if (requested) take.open();
-        else take.close();
-        recording = requested;
-      }
-      WireBlock wire{input.sequence, input.pcm};
-      const auto start = std::chrono::steady_clock::now();
-      socket.send(&wire, sizeof(wire), false);
-      if (socket.receive(&wire, sizeof(wire), false) != sizeof(wire) || wire.sequence != input.sequence)
-        throw std::runtime_error("Spark returned an out-of-sequence audio block");
-      auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now() - start).count();
-      rtt_ = static_cast<int>(elapsed / 100);
-      const uint32_t target = input.sequence + lead;
-      playback_.push({epoch, target, wire.pcm});
-      alignedWet[target % slots] = wire.pcm;
-      if (recording) take.append(input.pcm, alignedWet[input.sequence % slots]);
-    }
-  } catch (const std::exception& e) {
-    if (phase() != Phase::closing) {
+      exchanging = false;
+      sender.join();
+      if (phase() == Phase::closing) break;
+      if (sendError) std::rethrow_exception(sendError);
+      if (receiveError) std::rethrow_exception(receiveError);
+    } catch (const std::exception& e) {
       std::lock_guard<std::mutex> lock(messageMutex_);
       message_ = e.what();
-      error = true;
+    }
+
+    auto state = phase();
+    if (state == Phase::connecting && phase_.compare_exchange_strong(state, Phase::failed)) return;
+    if (state == Phase::live) phase_.compare_exchange_strong(state, Phase::reconnecting);
+    for (int tick = 0; tick < 25 && phase() == Phase::reconnecting; ++tick) {
+      std::this_thread::sleep_for(20ms);
     }
   }
   liveEpoch_ = 0;
-  recordRequested_ = false;
-  phase_ = error ? Phase::failed : Phase::stopped;
+  phase_ = Phase::stopped;
 }
 }
