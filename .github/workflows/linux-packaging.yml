@@ -2,6 +2,8 @@ name: Darius Linux packages
 
 on:
   workflow_dispatch:
+  push:
+    branches: ['release/darius-*']
   release:
     types: [published]
 
