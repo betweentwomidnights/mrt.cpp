@@ -16,6 +16,7 @@ RUN python3 -m venv /opt/litert \
 WORKDIR /src
 COPY CMakeLists.txt ./
 COPY src src
+COPY include include
 COPY vendor vendor
 COPY ggml ggml
 RUN --mount=type=cache,target=/build,sharing=locked \

@@ -8,7 +8,11 @@
 #include "litert/c/litert_options.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "sentencepiece_processor.h"
+#ifdef _WIN32
+#include <icu.h>
+#else
 #include "unicode/ucasemap.h"
+#endif
 
 #include <algorithm>
 #include <cmath>

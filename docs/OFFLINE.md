@@ -17,10 +17,16 @@ Priming is optional. For DAW audio that starts on a downbeat, pass its BPM, the 
 }
 ```
 
-Send the percent-encoded JSON in `X-MRT-Settings` and the stereo 48 kHz PCM16 WAV as the body of `POST /render`. Omit `priming` or set `bars` to `0` for a baseline. The CLI exposes `--prime-bpm`, `--prime-bars`, and `--beats-per-bar` on `mrt-generate --wav`. No tempo is assumed for standalone files.
+Send the percent-encoded JSON in `X-MRT-Settings` and the WAV as the body of `POST /render`. Use stereo 48 kHz PCM16 for the Spark development bridge. The native Darius server also accepts other supported sample rates and mono. Omit `priming` or set `bars` to `0` for a baseline. The CLI exposes `--prime-bpm`, `--prime-bars`, and `--beats-per-bar` on `mrt-generate --wav`. No tempo is assumed for standalone files.
+
+## Eight bars at 84 BPM
+
+All three Spark comparisons returned 1,097,143 samples per channel. Two bars prepended 274,286 samples and four bars prepended 548,571. Both primed versions had accompaniment in the opening 320 ms, which was silent in the zero-bar version because of the normal model advance. Priming remains opt-in while the musical results are compared.
+
+The RTX 5070 Laptop GPU completed the same two-bar test with native MusicCoCa text prompts in 26.39 s at Q8_0 and 19.35 s at Q4_K_M. Sampled total GPU memory peaked at 4,488 MiB and 3,607 MiB respectively. These numbers are from one run per encoding on an 8,151 MiB laptop GPU, with the same codec, prompt blend, and audio. The native server separately verified the original 44.1 kHz take through `POST /render`, then served the existing Jam streaming client.
 
 ## Integration order
 
 1. Verify the zero, two, and four bar renders from the 84 BPM guitar take. Measure native CUDA memory and wall time on the 8 GB laptop for Q8_0 and Q4_K_M before selecting a model profile or priming default.
-2. Move model loading, rendering, and input/output alignment behind one reusable native library. Use the sibling SA3 and Yuey size-tagged V1 function table, explicit defaults and library-owned results. Route the CLI and Darius offline server through that library. Keep the existing Jam protocol available from the server and use the Jam transport boundary for a future local ABI client.
+2. Exercise the [native Darius runtime](C_ABI_V1.md) through the CLI, the offline C ABI, and the Jam protocol. Use the Jam transport boundary for a future local streaming ABI client.
 3. Validate core and backend release archives, `--props`, `/health`, checksums, and clean-machine startup against the gary4local native runtime contract. Wire the packaged Darius service into the installer and exercise both clients before retiring the development browser page.

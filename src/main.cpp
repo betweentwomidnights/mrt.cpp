@@ -1,8 +1,9 @@
 #include "cli.h"
 #include "model.h"
 #include "musiccoca.h"
-#include "priming.h"
+#include "offline.h"
 #include "spectrostream.h"
+#include "stream.h"
 #include "profile.h"
 #include "wav.h"
 
@@ -37,9 +38,9 @@ using Clock = std::chrono::steady_clock;
 using mrt::number;
 using mrt::parse_row;
 
-constexpr size_t anticipation_frames = 8;
+constexpr auto anticipation_frames = mrt::accompaniment_advance_frames;
 // Two codec startup frames, plus the pipe writes before processing its input.
-constexpr size_t max_stream_lead = anticipation_frames - 3;
+using mrt::max_stream_lead;
 
 constexpr std::array<const char *, 7> roles{{
     "bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "bass+drums+other",
@@ -82,7 +83,7 @@ struct StylePrompt {
     bool audio;
 };
 
-struct Options {
+struct Options : mrt::Sampling {
     std::string backend = "cpu";
     std::string forced_path;
     std::string logits_path;
@@ -92,15 +93,11 @@ struct Options {
     std::string style_weights;
     std::string live_style;
     std::string musiccoca;
-    float temperature = 1.0f;
-    int top_k = 30;
     int threads = 8;
-    uint32_t seed = 0;
     int role = -1;
     mrt::Priming priming;
     size_t stream_lead = 0;
     bool raw_timing = false;
-    bool split_encoder = false;
     bool pace = false;
     bool stream_timing = false;
     bool style_mapper = true;
@@ -212,47 +209,6 @@ void check_condition(const mrt::Conditioning & row, size_t line) {
                                      + ", column " + std::to_string(i + 1) + " is out of range");
         }
     }
-}
-
-int sample(const mrt::Logits & logits, float temperature, int top_k, std::mt19937 & rng) {
-    if (temperature == 0 || top_k == 1) {
-        return std::max_element(logits.begin(), logits.end()) - logits.begin();
-    }
-    std::array<int, mrt::codebook_size> order{};
-    std::iota(order.begin(), order.end(), 0);
-    std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int a, int b) {
-        return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
-    });
-    std::array<double, mrt::codebook_size> weights{};
-    for (int i = 0; i < top_k; ++i) {
-        weights[i] = std::exp((static_cast<double>(logits[order[i]]) - logits[order[0]]) / temperature);
-    }
-    std::discrete_distribution<int> draw(weights.begin(), weights.begin() + top_k);
-    return order[draw(rng)];
-}
-
-mrt::Tokens generate_frame(mrt::Model & model, const mrt::Conditioning & condition,
-                           const Options & args, std::mt19937 & rng,
-                           const mrt::Tokens * forced = nullptr, std::ostream * logits_out = nullptr,
-                           mrt::FrameTiming * timing = nullptr) {
-    mrt::ProfileRange profile("mrt.frame");
-    model.begin_frame(condition, timing, args.split_encoder);
-    mrt::Tokens tokens{};
-    for (int level = 0; level < mrt::output_levels; ++level) {
-        auto logits = model.depth_logits(timing);
-        mrt::ProfileRange sample_profile("mrt.sample");
-        if (!std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); })) {
-            throw std::runtime_error("non-finite logits");
-        }
-        if (logits_out && !logits_out->write(reinterpret_cast<const char *>(logits.data()), sizeof(logits))) {
-            throw std::runtime_error("could not write logits");
-        }
-        const int override_token = forced ? (*forced)[level] : -1;
-        tokens[level] = override_token < 0 ? sample(logits, args.temperature, args.top_k, rng)
-                                           : override_token;
-        model.accept_token(tokens[level]);
-    }
-    return tokens;
 }
 
 double seconds_since(Clock::time_point start) {
@@ -547,99 +503,23 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
     if (std::filesystem::exists(output_path)) {
         throw std::runtime_error("WAV output already exists");
     }
-    mrt::default_codec_precision(args.backend);
-    auto audio = mrt::read_wav_48k(input_path);
-    const size_t original_size = audio.size();
-    const size_t prefix = 2 * mrt::prime_frames(original_size / 2, 48000, args.priming);
-    if (prefix) {
-        audio.resize(original_size + prefix);
-        std::move_backward(audio.begin(), audio.begin() + original_size, audio.end());
-        std::copy_n(audio.begin() + prefix, prefix, audio.begin());
-        std::cerr << "Priming with " << prefix / 2 << " input samples per channel\n";
+    const mrt::OfflineRender settings{model_path, codec_path, args.backend, args.threads,
+                                      args, args.priming, args.raw_timing};
+    const auto condition = wav_conditioning(args, StyleControl(args).tokens());
+    const auto result = mrt::render_offline(settings, mrt::read_wav_48k(input_path), condition);
+    if (result.primed_samples_per_channel) {
+        std::cerr << "Priming with " << result.primed_samples_per_channel << " input samples per channel\n";
     }
-    auto condition = wav_conditioning(args, StyleControl(args).tokens());
-    const auto encode_start = Clock::now();
-    mrt::SpectroStream codec(codec_path, args.backend, args.threads);
-    const auto encoded = codec.encode(audio, mrt::audio_levels);
-    const size_t frames = encoded.size() / mrt::audio_levels;
-    std::cerr << "SpectroStream encode and codec load: " << seconds_since(encode_start) << " s\n";
-
-    std::vector<int32_t> generated;
-    generated.reserve(frames * mrt::output_levels);
-    {
-        std::mt19937 rng(args.seed);
-        mrt::Model model(model_path, args.backend, args.threads);
-        const auto start = Clock::now();
-        for (size_t frame = 0; frame < frames; ++frame) {
-            std::copy_n(encoded.data() + frame * mrt::audio_levels, mrt::audio_levels,
-                        condition.begin() + mrt::style_levels);
-            const auto codes = generate_frame(model, condition, args, rng);
-            generated.insert(generated.end(), codes.begin(), codes.end());
-        }
-        report_generation(frames, seconds_since(start));
-    }
-
-    const auto decode_start = Clock::now();
-    const auto decoded = codec.decode(generated, mrt::output_levels);
-    constexpr size_t anticipation = anticipation_frames * mrt::codec_frame_samples * 2;
-    const size_t shift = args.raw_timing ? 0 : std::min(anticipation, audio.size());
-    std::vector<float> output(original_size);
-    for (size_t i = shift > prefix ? shift - prefix : 0; i < output.size(); ++i) {
-        output[i] = 0.5f * decoded[prefix + i - shift];
-    }
-    mrt::write_wav_48k(output_path, output);
-    std::cerr << "SpectroStream decode and WAV write: " << seconds_since(decode_start) << " s\n";
+    std::cerr << "SpectroStream encode and codec load: " << result.encode_seconds << " s\n";
+    report_generation(result.model_frames, result.generation_seconds);
+    const auto started = Clock::now();
+    mrt::write_wav_48k(output_path, result.stereo);
+    std::cerr << "SpectroStream decode and WAV write: " << result.decode_seconds + seconds_since(started) << " s\n";
 }
 
 
-using StreamTiming = std::array<uint32_t, 3>;
-
-class AccompanimentStream {
-public:
-    AccompanimentStream(const char * model_path, const char * codec_path,
-                        const Options & args, StyleControl & style)
-        : args_(args), style_(style), condition_(wav_conditioning(args, style.tokens())), rng_(args.seed),
-          codec_(codec_path, args.backend, args.threads), model_(model_path, args.backend, args.threads) {}
-
-    bool push(const mrt::PCMFrame & input, mrt::PCMFrame & result, StreamTiming * timing = nullptr) {
-        const auto begin = timing ? Clock::now() : Clock::time_point{};
-        mrt::InputCodes codes{};
-        {
-            mrt::ProfileRange profile("mrt.codec_encode");
-            if (!codec_.encode_frame(input, codes)) {
-                if (timing) *timing = {elapsed_us(begin), 0, 0};
-                return false;
-            }
-        }
-        const auto encoded = timing ? Clock::now() : Clock::time_point{};
-        style_.refresh();
-        std::copy(style_.tokens().begin(), style_.tokens().end(), condition_.begin());
-        std::copy(codes.begin(), codes.end(), condition_.begin() + mrt::style_levels);
-        last_ = generate_frame(model_, condition_, args_, rng_);
-        const auto generated = timing ? Clock::now() : Clock::time_point{};
-        mrt::ProfileRange profile("mrt.codec_decode");
-        const bool ready = codec_.decode_frame(last_, result);
-        if (timing) *timing = {elapsed_us(begin, encoded), elapsed_us(encoded, generated), elapsed_us(generated)};
-        return ready;
-    }
-
-    bool flush_decoder(mrt::PCMFrame & result) {
-        return codec_.decode_frame(last_, result);
-    }
-
-private:
-    static uint32_t elapsed_us(Clock::time_point begin, Clock::time_point end = Clock::now()) {
-        return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count());
-    }
-
-    const Options & args_;
-    StyleControl & style_;
-    mrt::Conditioning condition_;
-    std::mt19937 rng_;
-    mrt::SpectroStream codec_;
-    mrt::Model model_;
-    mrt::OutputCodes last_{};
-};
+using mrt::AccompanimentStream;
+using mrt::StreamTiming;
 
 void stream_file(AccompanimentStream & stream, const std::vector<float> & input,
                  const char * output_path, const Options & args) {
@@ -719,27 +599,23 @@ void stream_pipe(AccompanimentStream & stream, size_t lead, bool timed) {
     }
 #endif
     constexpr size_t values = mrt::PCMFrame{}.size();
-    std::deque<mrt::PCMFrame> queue;
+    mrt::EarlyStream early(stream, lead);
     std::array<uint8_t, values * 2> bytes{};
     StreamTiming previous{};
-    size_t tick = 0;
     while (std::cin.read(reinterpret_cast<char *>(bytes.data()), bytes.size()) || std::cin.gcount()) {
         const size_t n = std::cin.gcount();
         if (n % 4 || std::cin.bad()) throw std::runtime_error("invalid stereo s16le input");
-        mrt::PCMFrame input{}, pcm{};
+        mrt::PCMFrame input{};
         for (size_t i = 0; i < n / 2; ++i) {
             const auto code = uint16_t(bytes[2*i]) | uint16_t(bytes[2*i + 1]) << 8;
             input[i] = int16_t(code) / 32768.0f;
         }
-        bytes.fill(0);
-        if (tick >= anticipation_frames - lead && !queue.empty()) {
-            for (size_t i = 0; i < n / 2; ++i) {
-                const auto value = std::clamp(0.5f * queue.front()[i], -1.0f, 1.0f);
-                const auto sample = static_cast<uint16_t>(std::min(std::lround(value * 32768.0f), 32767L));
-                bytes[2*i] = sample & 255;
-                bytes[2*i + 1] = sample >> 8;
-            }
-            queue.pop_front();
+        const auto pcm = early.reply();
+        for (size_t i = 0; i < n / 2; ++i) {
+            const auto value = std::clamp(0.5f * pcm[i], -1.0f, 1.0f);
+            const auto sample = static_cast<uint16_t>(std::min(std::lround(value * 32768.0f), 32767L));
+            bytes[2*i] = sample & 255;
+            bytes[2*i + 1] = sample >> 8;
         }
         std::cout.write(reinterpret_cast<const char *>(bytes.data()), n);
         if (timed) {
@@ -755,8 +631,7 @@ void stream_pipe(AccompanimentStream & stream, size_t lead, bool timed) {
         if (!std::cout) throw std::runtime_error("could not write stereo s16le output");
         // The model anticipates eight frames. Deliver the queued output for
         // input frame tick + lead before computing future accompaniment.
-        if (stream.push(input, pcm, timed ? &previous : nullptr)) queue.push_back(pcm);
-        ++tick;
+        early.advance(input, timed ? &previous : nullptr);
     }
     if (!std::cin.eof()) throw std::runtime_error("could not read stereo s16le input");
 }
@@ -777,7 +652,11 @@ void run_stream(const char * model_path, const char * codec_path, const char * i
     }
     mrt::default_codec_precision(args.backend);
     StyleControl style(args);
-    AccompanimentStream stream(model_path, codec_path, args, style);
+    const mrt::OfflineRender settings{model_path, codec_path, args.backend, args.threads, args};
+    AccompanimentStream stream(settings, wav_conditioning(args, style.tokens()), [&] {
+        style.refresh();
+        return style.tokens();
+    });
     if (pipe) {
         stream_pipe(stream, args.stream_lead, args.stream_timing);
     } else {
