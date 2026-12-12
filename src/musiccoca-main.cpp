@@ -7,7 +7,7 @@
 namespace {
 
 void usage(std::ostream & out) {
-    out << "Usage: mrt-musiccoca RESOURCES --text PROMPT [--seed N] [--no-mapper]\n"
+    out << "Usage: mrt-musiccoca RESOURCES --text PROMPT [--text PROMPT ...] [--seed N] [--no-mapper]\n"
         << "       mrt-musiccoca RESOURCES --audio INPUT.wav\n"
         << "Writes one row of 12 MusicCoCa style codes.\n";
 }
@@ -28,13 +28,17 @@ int main(int argc, char ** argv) {
         const std::string mode = argv[2];
         uint32_t seed = 0;
         bool mapper = true;
+        std::vector<std::string> texts;
         if (mode == "--text") {
+            texts.emplace_back(argv[3]);
             for (int i = 4; i < argc; ++i) {
                 const std::string flag = argv[i];
                 if (flag == "--no-mapper") {
                     mapper = false;
                 } else if (flag == "--seed" && i + 1 < argc) {
                     seed = mrt::number<uint32_t>(argv[++i]);
+                } else if (flag == "--text" && i + 1 < argc) {
+                    texts.emplace_back(argv[++i]);
                 } else {
                     throw std::runtime_error("invalid MusicCoCa option: " + flag);
                 }
@@ -45,8 +49,16 @@ int main(int argc, char ** argv) {
 
         const auto start = std::chrono::steady_clock::now();
         mrt::MusicCoCa model(argv[1]);
-        const auto tokens = mode == "--text" ? model.from_text(argv[3], seed, mapper)
-                                              : model.from_audio(argv[3]);
+        mrt::StyleTokens tokens;
+        if (texts.size() == 1) {
+            tokens = model.from_text(texts.front(), seed, mapper);
+        } else if (mode == "--text") {
+            std::vector<mrt::StyleEmbedding> embeddings;
+            for (const auto & text : texts) embeddings.push_back(model.embed_text(text, seed, mapper));
+            tokens = model.blend(embeddings, std::vector<float>(embeddings.size(), 1.f));
+        } else {
+            tokens = model.from_audio(argv[3]);
+        }
         for (size_t i = 0; i < tokens.size(); ++i) {
             std::cout << tokens[i] << (i + 1 == tokens.size() ? '\n' : ' ');
         }

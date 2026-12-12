@@ -97,7 +97,8 @@ Weights::Weights(ggml_backend_t backend, const std::string & path,
         auto size = gguf_get_tensor_size(file.get(), i);
         const auto type = gguf_get_tensor_type(file.get(), i);
         const bool supported = type == GGML_TYPE_F32 ||
-            (reduced_precision && (type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0));
+            (reduced_precision && (type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0 ||
+                                   type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K));
         if (!supported
             || data_offset > length || offset > length - data_offset
             || size > length - data_offset - offset) {

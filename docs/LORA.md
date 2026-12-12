@@ -1,5 +1,7 @@
 # Train an MRT3 accompaniment LoRA
 
+Use the base MRT3 checkpoint for accompaniment. The training pipeline is experimental, and the current DnB adapters are not recommended for regular use. They have not shown reliable musical improvements in jam tests.
+
 Google's v3.0.0 release includes the base checkpoint and JAX model. The upstream README lists supervised fine-tuning as a future update. This workflow uses the released JAX model and trains low-rank adapters on paired audio stems. [Upstream release](https://github.com/magenta/magenta-realtime/releases/tag/v3.0.0) [Training design](https://magenta.tensorflow.org/magenta-realtime-3)
 
 ## Prepare synchronized stems

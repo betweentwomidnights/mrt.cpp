@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -107,6 +108,16 @@ def engine_args(config, weights, mode="--stream", source="-", output="-"):
         raise ValueError("Use up to two prompts of up to 280 characters each.")
     args = [ENGINE, mode, MODELS[model_id][1], CODEC, str(source), str(output),
             "--backend", "cuda", "--role", role]
+    if "priming" in config:
+        prime = config["priming"]
+        if mode != "--wav" or not isinstance(prime, dict):
+            raise ValueError("Priming is available for offline renders.")
+        bars, bpm, beats = prime.get("bars"), prime.get("bpm", 0), prime.get("beatsPerBar", 4)
+        if (type(bars) is not int or not 0 <= bars <= 32 or type(beats) is not int or not 1 <= beats <= 32
+                or type(bpm) not in (float, int) or not 0 <= bpm <= 10000 or not math.isfinite(bpm)
+                or (bars and bpm <= 0)):
+            raise ValueError("Priming needs a positive BPM, up to 32 bars and 1 to 32 beats per bar.")
+        args.extend(("--prime-bars", str(bars), "--prime-bpm", str(bpm), "--beats-per-bar", str(beats)))
     if prompts:
         args.extend(("--musiccoca", MUSICCOCA))
     for prompt in prompts:

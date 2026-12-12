@@ -1,6 +1,7 @@
 #include "cli.h"
 #include "model.h"
 #include "musiccoca.h"
+#include "priming.h"
 #include "spectrostream.h"
 #include "profile.h"
 #include "wav.h"
@@ -61,6 +62,9 @@ void usage(std::ostream & out) {
         << "  --stats FILE         Token mode: per-frame timings as CSV\n"
         << "  --split-encoder      Time the encoder and temporal decoder separately\n"
         << "  --role NAME          WAV mode: target role (e.g. bass, drums, other)\n"
+        << "  --prime-bars N       Offline WAV: replay up to N complete opening bars before output\n"
+        << "  --prime-bpm BPM      Tempo at the input's first downbeat\n"
+        << "  --beats-per-bar N    Beats per bar at that tempo (default 4)\n"
         << "  --style-tokens FILE  WAV mode: one row of 12 raw MusicCoCa codes\n"
 #ifdef MRT_HAS_MUSICCOCA
         << "  --musiccoca DIR      MusicCoCa resource directory for native prompts\n"
@@ -93,6 +97,7 @@ struct Options {
     int threads = 8;
     uint32_t seed = 0;
     int role = -1;
+    mrt::Priming priming;
     size_t stream_lead = 0;
     bool raw_timing = false;
     bool split_encoder = false;
@@ -139,6 +144,9 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         else if (!wav && flag == "--logits") result.logits_path = value;
         else if (!wav && flag == "--stats") result.stats_path = value;
         else if (wav && flag == "--style-tokens") result.style_path = value;
+        else if (wav && !stream && flag == "--prime-bars") result.priming.bars = number<unsigned>(value);
+        else if (wav && !stream && flag == "--prime-bpm") result.priming.bpm = number<double>(value);
+        else if (wav && !stream && flag == "--beats-per-bar") result.priming.beats_per_bar = number<unsigned>(value);
         else if (wav && flag == "--prompt") result.prompts.push_back({value, false});
         else if (wav && flag == "--style-audio") result.prompts.push_back({value, true});
         else if (wav && flag == "--style-weights") result.style_weights = value;
@@ -185,6 +193,10 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
     }
     if (result.pace && result.raw_timing) {
         throw std::runtime_error("paced playback uses the model's accompaniment offset");
+    }
+    mrt::validate_priming(result.priming);
+    if (result.raw_timing && result.priming.bars) {
+        throw std::runtime_error("priming requires aligned WAV output");
     }
     return result;
 }
@@ -536,7 +548,15 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
         throw std::runtime_error("WAV output already exists");
     }
     mrt::default_codec_precision(args.backend);
-    const auto audio = mrt::read_wav_48k(input_path);
+    auto audio = mrt::read_wav_48k(input_path);
+    const size_t original_size = audio.size();
+    const size_t prefix = 2 * mrt::prime_frames(original_size / 2, 48000, args.priming);
+    if (prefix) {
+        audio.resize(original_size + prefix);
+        std::move_backward(audio.begin(), audio.begin() + original_size, audio.end());
+        std::copy_n(audio.begin() + prefix, prefix, audio.begin());
+        std::cerr << "Priming with " << prefix / 2 << " input samples per channel\n";
+    }
     auto condition = wav_conditioning(args, StyleControl(args).tokens());
     const auto encode_start = Clock::now();
     mrt::SpectroStream codec(codec_path, args.backend, args.threads);
@@ -563,9 +583,9 @@ void run_wav(const char * model_path, const char * codec_path, const char * inpu
     const auto decoded = codec.decode(generated, mrt::output_levels);
     constexpr size_t anticipation = anticipation_frames * mrt::codec_frame_samples * 2;
     const size_t shift = args.raw_timing ? 0 : std::min(anticipation, audio.size());
-    std::vector<float> output(audio.size());
-    for (size_t i = shift; i < output.size(); ++i) {
-        output[i] = 0.5f * decoded[i - shift];
+    std::vector<float> output(original_size);
+    for (size_t i = shift > prefix ? shift - prefix : 0; i < output.size(); ++i) {
+        output[i] = 0.5f * decoded[prefix + i - shift];
     }
     mrt::write_wav_48k(output_path, output);
     std::cerr << "SpectroStream decode and WAV write: " << seconds_since(decode_start) << " s\n";
