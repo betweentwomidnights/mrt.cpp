@@ -161,10 +161,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          foreach ($dll in Get-ChildItem "$env:RUNNER_TEMP/ggml-cuda-bundle" -Filter *.dll) {
+          # gh prints nothing on success without a terminal, so name each DLL,
+          # and refuse a bundle with nothing to verify.
+          $dlls = @(Get-ChildItem "$env:RUNNER_TEMP/ggml-cuda-bundle" -Filter *.dll)
+          if (!($dlls.Name -contains 'ggml-cuda.dll')) { throw 'The ggml-cuda bundle has no ggml-cuda.dll to verify' }
+          foreach ($dll in $dlls) {
             gh attestation verify $dll.FullName --repo $env:GITHUB_REPOSITORY `
               --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/release-windows.yml"
             if ($LASTEXITCODE -ne 0) { throw "$($dll.Name) has no attestation from this repository's Windows release workflow" }
+            Write-Host "Verified $($dll.Name)"
           }
 
       - name: Install Vulkan SDK
