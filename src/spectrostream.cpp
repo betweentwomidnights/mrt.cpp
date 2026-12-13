@@ -279,20 +279,27 @@ struct SpectroStream::Impl {
                              tl, tr, 0, 0, 0, 0);
         }
 
+        // A few positions keep the filters first, so GPU backends use their
+        // matrix-vector kernels. Otherwise the positions lead: the result is
+        // already spatial-first, and layers with few filters or long spans
+        // (such as the two-channel output) still fill the GPU with tiles.
+        auto product = [&](Tensor * cols, Tensor * filters, int64_t freq, int64_t time) {
+            if (cols->ne[1] <= 8) {
+                auto * y = ggml_add(ctx, matmul(ctx, filters, cols), bias);
+                return to_spatial_first(ctx, ggml_reshape_3d(ctx, y, out, freq, time));
+            }
+            auto * y = ggml_add(ctx, matmul(ctx, cols, filters), ggml_reshape_2d(ctx, bias, 1, out));
+            return ggml_reshape_3d(ctx, y, freq, time, out);
+        };
         const int64_t span = kf * kt * in;
         if (kf == 1 && kt == 1 && stride.freq == 1 && stride.time == 1) {
             auto * cols = ggml_reshape_2d(ctx, to_channels_first(ctx, x), in, x->ne[0] * x->ne[1]);
-            auto * y = matmul(ctx, ggml_reshape_2d(ctx, w, in, out), cols);
-            y = ggml_add(ctx, y, bias);
-            return to_spatial_first(ctx, ggml_reshape_3d(ctx, y, out, x->ne[0], x->ne[1]));
+            return product(cols, ggml_reshape_2d(ctx, w, in, out), x->ne[0], x->ne[1]);
         }
         auto * cols = ggml_im2col(ctx, w, x, stride.freq, stride.time,
                                  symmetric_freq, 0, 1, 1, true, GGML_TYPE_F32);
         const int64_t freq = cols->ne[1], time = cols->ne[2];
-        auto * y = matmul(ctx, ggml_reshape_2d(ctx, w, span, out),
-                          ggml_reshape_2d(ctx, cols, span, freq * time));
-        y = ggml_add(ctx, y, bias);
-        return to_spatial_first(ctx, ggml_reshape_3d(ctx, y, out, freq, time));
+        return product(ggml_reshape_2d(ctx, cols, span, freq * time), ggml_reshape_2d(ctx, w, span, out), freq, time);
     }
 
     Tensor * encoder_block(CodecGraph & build, Tensor * x, int block) {
