@@ -498,7 +498,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc != 1) throw std::invalid_argument("usage: darius-server [--version | --props]");
-        const int port = mrt::number<int>(env("MRT_PORT", "8765"));
+        const int port = mrt::number<int>(env("MRT_PORT", "8008"));
         if (port < 1 || port > 65535) throw std::invalid_argument("invalid MRT_PORT");
         Paths paths;
         OfflineEndpoint offline(paths);

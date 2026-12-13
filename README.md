@@ -27,7 +27,7 @@ For Darius, see [offline accompaniment and bar-aligned priming](docs/OFFLINE.md)
 
 ## Jam on Windows
 
-MRT3 Jam is a standalone iPlug2 app for playing through an ASIO interface. By default it uses the same Spark `mrt-live` service and SSH tunnel as the browser interface below.
+MRT3 Jam is a standalone iPlug2 app for playing through an ASIO interface. By default it connects to the Darius service that gary4local runs on port 8008. To play through the Spark `mrt-live` service and SSH tunnel used by the browser interface below, set `MRT_JAM_PORT` to `8765` before launching Jam.
 
 Build with Visual Studio 2022 and the Desktop development with C++ workload.
 
@@ -46,11 +46,11 @@ Use **+** and **−** to add or remove up to four style rows. Click a field and 
 
 The audio callback exchanges timed PCM blocks with a worker. `build-jam/Release/mrt-jam-probe.exe` exercises the same queues with synthetic audio and runs without an audio device.
 
-For dropout diagnostics, run `build-jam/Release/mrt-jam-probe.exe 60 8765 --timing-csv trace.csv` or set `MRT_JAM_TRACE_DIR` to an existing directory before launching Jam. Both the native Darius server and the current Spark bridge support these traces. The CSV splits each round trip into server queue time, reply assembly or engine exchange, and time outside the server. That last value includes both directions of the transport and client overhead. The CSV keeps the existing `spark_*` field names for either server. The `previous_*` columns report the previous wire block's codec and transformer work because MRT3 sends the audio reply before processing the current input. `slack_us` estimates the deadline at 0 ms extra delay from the capture timestamp. Blocks dropped before transmission appear as gaps in `input_sequence`.
+For dropout diagnostics, run `build-jam/Release/mrt-jam-probe.exe 60 8008 --timing-csv trace.csv` or set `MRT_JAM_TRACE_DIR` to an existing directory before launching Jam. Both the native Darius server and the current Spark bridge support these traces. The CSV splits each round trip into server queue time, reply assembly or engine exchange, and time outside the server. That last value includes both directions of the transport and client overhead. The CSV keeps the existing `spark_*` field names for either server. The `previous_*` columns report the previous wire block's codec and transformer work because MRT3 sends the audio reply before processing the current input. `slack_us` estimates the deadline at 0 ms extra delay from the capture timestamp. Blocks dropped before transmission appear as gaps in `input_sequence`.
 
 ### Connect to a managed Darius server
 
-Jam connects to port 8765 on the laptop by default. If you keep the Spark tunnel on that port, set a different `public_port` in gary4local's headless Darius profile and launch Jam with the same port. Both endpoints use the Jam `/stream` protocol.
+Jam connects to port 8008 on the laptop by default, which is where gary4local runs Darius. For a headless Darius profile with a different `public_port`, launch Jam with the same port. The Spark tunnel stays on 8765, so both can run at once. Both endpoints use the Jam `/stream` protocol.
 
 ```powershell
 $env:MRT_JAM_PORT = '18772'
