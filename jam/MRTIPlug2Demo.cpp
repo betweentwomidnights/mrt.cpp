@@ -1,6 +1,7 @@
-#include "MrtJam.h"
+#include "MRTIPlug2Demo.h"
 #include "IPlug_include_in_plug_src.h"
 #include "IControls.h"
+#include "GaryControls.h"
 
 #include <algorithm>
 #include <chrono>
@@ -16,12 +17,7 @@ using namespace mrtjam;
 
 namespace {
 enum Tags { kStatus = 1, kTransport, kRecord, kMeter, kRoleControl, kAddStyle, kStyleHelp, kFooter, kRows };
-enum RowControl { kPromptField, kWeightKnob, kDice, kRemoveStyle, kRowControls };
-const IColor background{255, 19, 25, 27};
-const IColor panel{255, 31, 40, 43};
-const IColor textColor{255, 237, 243, 238};
-const IColor muted{255, 167, 187, 180};
-const IColor green{255, 169, 237, 173};
+enum RowControl { kPromptField, kWeightSlider, kDice, kRemoveStyle, kRowControls };
 using Text = ITextControl;
 #if defined(VST3_API)
 // The host owns devices and mixing. The plug-in passes its track through,
@@ -32,7 +28,25 @@ constexpr bool hostedPlugin = false;
 #endif
 constexpr int stateVersion = 1;
 
+// Layout, in points. The window grows by one row pitch for each style prompt.
+constexpr float left = 24, right = PLUG_WIDTH - 24, gutter = 12;
+constexpr float rowsTop = 304, rowPitch = 40, rowHeight = 30;
+
 int rowTag(int row, RowControl control) { return kRows + row * kRowControls + control; }
+
+// Column index of count equal columns between left and right.
+IRECT column(float top, float bottom, int count, int index) {
+  const float width = (right - left - gutter * (count - 1)) / count;
+  const float x = left + index * (width + gutter);
+  return IRECT(x, top, x + width, bottom);
+}
+
+template <class Control> Control* at(const IRECT& bounds, Control* control) {
+  control->SetTargetAndDrawRECTs(bounds);
+  return control;
+}
+
+float windowHeight(int visibleRows) { return rowsTop + rowPitch * visibleRows + 30; }
 
 std::filesystem::path tracePath() {
   size_t length = 0;
@@ -46,21 +60,25 @@ std::filesystem::path tracePath() {
 
 class PromptField : public IEditableTextControl {
 public:
-  PromptField(const IText& text, const char* initial, std::function<void(const char*)> change)
-      : IEditableTextControl(IRECT(), initial, text, panel), change_(std::move(change)) {
+  PromptField(const char* initial, std::function<void(const char*)> change)
+      : IEditableTextControl(IRECT(), initial, gary::Label(13.f, COLOR_WHITE).WithTEColors(gary::PanelDark(), COLOR_WHITE)),
+        change_(std::move(change)) {
     SetTextEntryLength(280);
     SetTooltip("Type a style, instrument, mood, or genre");
   }
 
   void Draw(IGraphics& g) override {
-    g.FillRoundRect(panel, mRECT, 4.f);
-    const auto body = mRECT.GetReducedFromLeft(10).GetReducedFromRight(8);
+    using namespace gary;
+    g.FillRoundRect(ButtonFill(), mRECT, 3.f);
+    g.DrawRoundRect(GetMouseIsOver() ? Red() : Frame(), mRECT, 3.f);
+    const auto body = mRECT.GetReducedFromLeft(9).GetReducedFromRight(8);
     const bool empty = !*GetStr();
-    g.DrawText(mText.WithFGColor(empty ? muted : textColor), empty ? "Type a prompt" : GetStr(), body);
+    const IText text = mText.WithFGColor(empty ? TextDim() : COLOR_WHITE);
+    g.DrawText(text, empty ? "type a prompt" : FitText(g, text, GetStr(), body.W()).c_str(), body);
   }
 
   void OnMouseDown(float, float, const IMouseMod&) override {
-    GetUI()->CreateTextEntry(*this, mText, mRECT.GetReducedFromLeft(4), GetStr());
+    GetUI()->CreateTextEntry(*this, mText, mRECT.GetReducedFromLeft(5), GetStr());
   }
 
   void OnTextEntryCompletion(const char* str, int) override {
@@ -72,29 +90,9 @@ public:
 private:
   std::function<void(const char*)> change_;
 };
-
-class DiceButton : public IVButtonControl {
-public:
-  DiceButton(IActionFunction action, const IVStyle& style)
-      : IVButtonControl(IRECT(), std::move(action), "", style) {
-    SetTooltip("Roll a new style prompt");
-  }
-
-  void Draw(IGraphics& g) override {
-    IVButtonControl::Draw(g);
-    const float x = mRECT.MW(), y = mRECT.MH();
-    const IRECT face(x - 8, y - 8, x + 8, y + 8);
-    g.DrawRoundRect(background, face, 3.f, nullptr, 1.5f);
-    g.FillCircle(background, x, y, 1.3f);
-    for (float dx : {-4.f, 4.f}) {
-      g.FillCircle(background, x + dx, y - 4.f, 1.3f);
-      g.FillCircle(background, x + dx, y + 4.f, 1.3f);
-    }
-  }
-};
 }
 
-MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) {
+MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) {
   GetParam(kModel)->InitEnum("Checkpoint", 0, {"MRT3 base", "DnB LoRA 10%", "DnB LoRA full"});
   if (hostedPlugin) GetParam(kGuitarInput)->InitEnum("Channels", 2, {"Left", "Right", "Stereo"});
   else GetParam(kGuitarInput)->InitEnum("Input", 1, {"Input 1", "Input 2", "Stereo"});
@@ -113,34 +111,36 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
 
   mMakeGraphicsFunc = [this] { return MakeGraphics(*this, PLUG_WIDTH, PLUG_HEIGHT, PLUG_FPS, GetScaleForScreen(PLUG_WIDTH, PLUG_HEIGHT)); };
   mLayoutFunc = [this](IGraphics* g) {
-    g->LoadFont("Roboto-Regular", ROBOTO_FN);
-    g->AttachPanelBackground(background);
-    const auto title = IText(30, textColor, "Roboto-Regular", EAlign::Near);
-    const auto label = IText(14, muted, "Roboto-Regular", EAlign::Near);
-    const auto display = IText(15, textColor, "Roboto-Regular", EAlign::Near);
-    const auto style = DEFAULT_STYLE.WithColor(kBG, panel).WithColor(kFG, green).WithColor(kFR, textColor)
-        .WithLabelText(DEFAULT_LABEL_TEXT.WithFGColor(textColor));
-    const auto sliderStyle = style.WithValueText(DEFAULT_VALUE_TEXT.WithFGColor(muted));
-    const auto buttonStyle = style.WithLabelText(DEFAULT_LABEL_TEXT.WithFGColor(background));
-    g->AttachControl(new Text(IRECT(24, 16, 540, 55), "MRT3 Jam", title));
-    g->AttachControl(new Text(IRECT(24, 59, 545, 87), "", display), kStatus);
-    g->AttachControl(new Text(IRECT(24, 94, 545, 117), "", label), kMeter);
+    using namespace gary;
+    g->LoadFont(font, ROBOTO_FN);
+    g->AttachPanelBackground(Background());
+    g->EnableMouseOver(true);
+    g->AttachControl(new Text(IRECT(left, 14, right, 44), "MRTIPlug2Demo", Label(22.f, COLOR_WHITE)));
+    g->AttachControl(new Text(IRECT(left, 14, right, 44), "MRT3", Label(12.f, Red(), EAlign::Far)));
+    g->AttachControl(new Text(IRECT(left, 46, right, 66), "", Label(13.f, COLOR_WHITE)), kStatus);
+    g->AttachControl(new Text(IRECT(left, 66, right, 84), "", Label()), kMeter);
+    g->AttachControl(new IPanelControl(IRECT(left, 91, right, 92), FrameSoft()));
+
+    const float choiceTop = 102, choiceBottom = 148;
     if (localRuntime_.empty())
-      g->AttachControl(new IVSwitchControl(IRECT(24, 129, 161, 183), kModel, "Checkpoint", style));
+      g->AttachControl(at(column(choiceTop, choiceBottom, 4, 0), new Choice(kModel, "checkpoint")));
     else
-      g->AttachControl(new Text(IRECT(24, 129, 161, 183), "MRT3 base", display));
-    g->AttachControl(new IVSwitchControl(IRECT(169, 129, 278, 183), kGuitarInput, hostedPlugin ? "Channels" : "Guitar input", style));
-    g->AttachControl(new IVSwitchControl(IRECT(286, 129, 431, 183), kRole, "Role", style), kRoleControl);
-    g->AttachControl(new IVSwitchControl(IRECT(439, 129, 546, 183), kDelay, "Extra delay", style));
+      g->AttachControl(new Text(column(choiceTop + 18, choiceBottom, 4, 0), "mrt3 base", Label(12.f, COLOR_WHITE)));
+    g->AttachControl(at(column(choiceTop, choiceBottom, 4, 1), new Choice(kGuitarInput, hostedPlugin ? "channels" : "guitar input")));
+    g->AttachControl(at(column(choiceTop, choiceBottom, 4, 2), new Choice(kRole, "role")), kRoleControl);
+    g->AttachControl(at(column(choiceTop, choiceBottom, 4, 3), new Choice(kDelay, "extra delay")));
+
+    const float levelTop = 160, levelBottom = 204;
     if (hostedPlugin)
-      g->AttachControl(new IVSwitchControl(IRECT(24, 193, 190, 247), kSource, "MRT3 hears", style))
+      g->AttachControl(at(column(levelTop, levelBottom, 3, 0), new Choice(kSource, "MRT3 hears")))
           ->SetTooltip("This track, or the track you pick as this plug-in's sidechain input");
     else
-      g->AttachControl(new IVSliderControl(IRECT(24, 193, 190, 247), kDry, "Dry", sliderStyle, false, EDirection::Horizontal));
-    g->AttachControl(new IVSliderControl(IRECT(198, 193, 364, 247), kInputGain, "Input gain", sliderStyle, false, EDirection::Horizontal))
+      g->AttachControl(at(column(levelTop, levelBottom, 3, 0), new Slider(kDry, "dry")));
+    g->AttachControl(at(column(levelTop, levelBottom, 3, 1), new Slider(kInputGain, "input gain")))
         ->SetTooltip("Raise a quiet source until the input meter peaks near 100%");
-    g->AttachControl(new IVSliderControl(IRECT(372, 193, 546, 247), kWet, "Accompaniment", sliderStyle, false, EDirection::Horizontal));
-    g->AttachControl(new IVButtonControl(IRECT(24, 259, 273, 309), [this](IControl*) {
+    g->AttachControl(at(column(levelTop, levelBottom, 3, 2), new Slider(kWet, "accompaniment")));
+
+    g->AttachControl(at(column(216, 254, 2, 0), new Button([this](IControl*) {
       const auto state = stream_.phase();
       if (state == Phase::live || state == Phase::connecting || state == Phase::reconnecting) {
         recorder_.finish();
@@ -156,53 +156,54 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
         options.localRuntime = localRuntime_;
         if (stream_.start(options)) missed_ = 0;
       }
-    }, "Start", buttonStyle), kTransport);
-    g->AttachControl(new IVButtonControl(IRECT(292, 259, 546, 309), [this](IControl*) {
+    }, "start", Button::Icon::none, 15.f)), kTransport);
+    g->AttachControl(at(column(216, 254, 2, 1), new Button([this](IControl*) {
       if (recorder_.phase() == TakePhase::recording) recorder_.finish();
       else if (stream_.phase() == Phase::live) recorder_.start();
-    }, "Record", buttonStyle), kRecord);
-    g->AttachControl(new Text(IRECT(24, 319, 187, 354), "Style prompts", display.WithSize(19)));
-    g->AttachControl(new Text(IRECT(188, 319, 482, 354), "Relative weights. Empty prompts are skipped.", label), kStyleHelp);
-    g->AttachControl(new IVButtonControl(IRECT(504, 320, 546, 352), [this, g](IControl*) {
+    }, "record", Button::Icon::none, 15.f)), kRecord);
+
+    g->AttachControl(new IPanelControl(IRECT(left, 265, right, 266), FrameSoft()));
+    g->AttachControl(new Text(IRECT(left, 272, left + 130, 296), "style prompts", Label(16.f, COLOR_WHITE)));
+    g->AttachControl(new Text(IRECT(left + 132, 272, right - 40, 296), "", Label()), kStyleHelp);
+    g->AttachControl(at(IRECT(right - 30, 270, right, 298), new Button([this, g](IControl*) {
       const auto first = std::find(styleVisible_.begin(), styleVisible_.end(), false);
       if (first == styleVisible_.end()) return;
       *first = true;
       updateStyleRows(*g);
       publishStyles();
-    }, "+", buttonStyle.WithLabelText(DEFAULT_LABEL_TEXT.WithSize(20).WithFGColor(background))), kAddStyle)
-        ->SetTooltip("Add a style prompt");
+    }, "+", Button::Icon::none, 18.f)), kAddStyle)->SetTooltip("Add a style prompt");
 
-    const auto knobStyle = sliderStyle.WithShowLabel(false).WithValueText(DEFAULT_VALUE_TEXT.WithSize(11).WithFGColor(muted));
     for (int row = 0; row < maxStyles; ++row) {
-      g->AttachControl(new PromptField(display, prompts_[row].text.c_str(), [this, row](const char* text) {
+      g->AttachControl(new PromptField(prompts_[row].text.c_str(), [this, row](const char* text) {
         prompts_[row].text = text;
         publishStyles();
       }), rowTag(row, kPromptField));
-      auto* knob = new IVKnobControl(IRECT(), kStyleWeight + row, "", knobStyle, true);
-      knob->SetActionFunction([this](IControl*) { publishStyles(); });
-      g->AttachControl(knob, rowTag(row, kWeightKnob))->SetTooltip("Relative style weight. Zero mutes this prompt.");
-      g->AttachControl(new DiceButton([this, row](IControl*) { rollStyle(row); }, buttonStyle), rowTag(row, kDice));
-      g->AttachControl(new IVButtonControl(IRECT(), [this, g, row](IControl*) {
+      g->AttachControl(new Slider(kStyleWeight + row, ""), rowTag(row, kWeightSlider))
+          ->SetActionFunction([this](IControl*) { publishStyles(); })
+          ->SetTooltip("Relative style weight. Zero mutes this prompt.");
+      g->AttachControl(new Button([this, row](IControl*) { rollStyle(row); }, "", Button::Icon::dice), rowTag(row, kDice))
+          ->SetTooltip("Roll a new style prompt");
+      g->AttachControl(new Button([this, g, row](IControl*) {
         styleVisible_[row] = false;
         updateStyleRows(*g);
         publishStyles();
-      }, "-", buttonStyle.WithLabelText(DEFAULT_LABEL_TEXT.WithSize(20).WithFGColor(background))),
-          rowTag(row, kRemoveStyle))->SetTooltip("Remove this style from the mix");
+      }, "x", Button::Icon::none, 13.f), rowTag(row, kRemoveStyle))->SetTooltip("Remove this style from the mix");
     }
-    g->AttachControl(new Text(IRECT(), hostedPlugin ? "Needs a Darius server, such as gary4local's. Takes in Music/MRT3 Jam." :
-        "Audio devices in File > Preferences. Takes in Music/MRT3 Jam.", label), kFooter);
+    g->AttachControl(new Text(IRECT(), hostedPlugin ?
+        "needs a darius server, such as gary4local's. takes save to Music/MRTIPlug2Demo" :
+        "audio devices in File > Preferences. takes save to Music/MRTIPlug2Demo", Label(11.f, TextFaint())), kFooter);
     g->EnableTooltips(true);
     updateStyleRows(*g);
   };
 }
 
-void MrtJam::updateStyleRows(IGraphics& g) {
+void MRTIPlug2Demo::updateStyleRows(IGraphics& g) {
   int visible = 0;
   for (int row = 0; row < maxStyles; ++row) {
-    const float y = 362.f + 55.f * visible;
+    const float y = rowsTop + rowPitch * visible;
     const std::array<IRECT, kRowControls> bounds{{
-      {24, y + 7, 406, y + 44}, {414, y, 458, y + 51},
-      {464, y + 7, 502, y + 44}, {509, y + 7, 546, y + 44}
+      {left, y, right - 186, y + rowHeight}, {right - 176, y, right - 72, y + rowHeight},
+      {right - 66, y, right - 36, y + rowHeight}, {right - 30, y, right, y + rowHeight}
     }};
     for (int control = 0; control < kRowControls; ++control) {
       auto* element = g.GetControlWithTag(rowTag(row, static_cast<RowControl>(control)));
@@ -213,15 +214,15 @@ void MrtJam::updateStyleRows(IGraphics& g) {
   }
   g.GetControlWithTag(kAddStyle)->SetDisabled(visible == maxStyles);
   static_cast<Text*>(g.GetControlWithTag(kStyleHelp))->SetStr(visible ?
-      "Relative weights. Empty prompts are skipped." : "Add a prompt to steer the accompaniment.");
-  const int height = 392 + 55 * visible;
-  g.GetControlWithTag(kFooter)->SetTargetAndDrawRECTs(IRECT(24, height - 27, 546, height - 7));
-  if (g.Height() != height) g.Resize(PLUG_WIDTH, height, g.GetDrawScale());
+      "relative weights. empty prompts are skipped." : "add a prompt to steer the accompaniment.");
+  const float height = windowHeight(visible);
+  g.GetControlWithTag(kFooter)->SetTargetAndDrawRECTs(IRECT(left, height - 26, right, height - 8));
+  if (g.Height() != height) g.Resize(PLUG_WIDTH, static_cast<int>(height), g.GetDrawScale());
   g.GetControl(0)->SetTargetAndDrawRECTs(g.GetBounds());
   g.SetAllControlsDirty();
 }
 
-void MrtJam::publishStyles() {
+void MRTIPlug2Demo::publishStyles() {
   LivePrompts active;
   for (int row = 0; row < maxStyles; ++row) {
     if (styleVisible_[row]) active[row] = {prompts_[row].text, GetParam(kStyleWeight + row)->Int()};
@@ -229,7 +230,7 @@ void MrtJam::publishStyles() {
   stream_.setStyles(active);
 }
 
-void MrtJam::rollStyle(int row) {
+void MRTIPlug2Demo::rollStyle(int row) {
   struct Suggestion { int category; int roles; const char* text; };
   // The dice cycles through instrumentation, mood, and genre for each row.
   static constexpr Suggestion pool[]{
@@ -278,48 +279,57 @@ void MrtJam::rollStyle(int row) {
   publishStyles();
 }
 
-void MrtJam::OnReset() {
+void MRTIPlug2Demo::OnReset() {
   recorder_.finish();
   stream_.stop();
   rateOkay_ = std::abs(GetSampleRate() - sampleRate) < 1.;
 }
 
-void MrtJam::OnIdle() {
+void MRTIPlug2Demo::OnIdle() {
   auto* g = GetUI();
   if (!g) return;
   const auto phase = stream_.phase();
   const bool local = !localRuntime_.empty();
   const bool invalidPort = !local && !loopbackPort_;
-  std::string status = local ? "Local MRT3" : "MRT server at " + endpoint_;
-  const char* button = "Start";
-  if (!rateOkay_) status = hostedPlugin ? "Set the host's sample rate to 48 kHz" : "Select 48 kHz in File > Preferences";
-  if (offline_) status = "Paused while the host renders offline";
-  if (phase == Phase::connecting) { status = local ? "Warming up local MRT3..." : "Connecting to " + endpoint_ + "..."; button = "Cancel"; }
-  if (phase == Phase::live) { status = local ? "Live on this computer" : "Live at " + endpoint_; button = "Stop"; }
-  if (phase == Phase::reconnecting) { status = "Reconnecting to " + endpoint_ + "..."; button = "Stop"; }
-  if (phase == Phase::closing) status = local ? "Stopping..." : "Disconnecting...";
-  if (invalidPort) status = "Set MRT_JAM_PORT to 1–65535 and relaunch";
+  std::string status = local ? "local MRT3" : "darius server at " + endpoint_;
+  const char* button = "start";
+  if (!rateOkay_) status = hostedPlugin ? "set the host's sample rate to 48 kHz" : "select 48 kHz in File > Preferences";
+  if (offline_) status = "paused while the host renders offline";
+  if (phase == Phase::connecting) { status = local ? "warming up local MRT3..." : "connecting to " + endpoint_ + "..."; button = "cancel"; }
+  if (phase == Phase::live) { status = local ? "live on this computer" : "live at " + endpoint_; button = "stop"; }
+  if (phase == Phase::reconnecting) { status = "reconnecting to " + endpoint_ + "..."; button = "stop"; }
+  if (phase == Phase::closing) status = local ? "stopping..." : "disconnecting...";
+  if (invalidPort) status = "set MRT_JAM_PORT to 1-65535 and relaunch";
   const auto take = recorder_.phase();
   const bool showError = phase == Phase::failed || (local && phase == Phase::live);
   const auto error = take == TakePhase::failed ? recorder_.error() :
                      showError ? stream_.message() : std::string{};
-  static_cast<Text*>(g->GetControlWithTag(kStatus))->SetStr(error.empty() ? status.c_str() : error.c_str());
+  auto* statusText = static_cast<Text*>(g->GetControlWithTag(kStatus));
+  statusText->SetStr(error.empty() ? status.c_str() : error.c_str());
+  IColor statusColor = !error.empty() ? gary::Red() : phase == Phase::live ? gary::Green() : COLOR_WHITE;
+  if (statusColor != statusText->GetText().mFGColor) {
+    statusText->SetText(statusText->GetText().WithFGColor(statusColor));
+    statusText->SetDirty(false);
+  }
   char meters[112];
-  std::snprintf(meters, sizeof(meters), "Input %.0f%%     %s %.1f ms     Missed output blocks %d",
-                inputPeak_.load() * 100, local ? "Local tick" : "RTT", stream_.blockTimeTenths() / 10., missed_.load());
+  std::snprintf(meters, sizeof(meters), "input %.0f%%     %s %.1f ms     missed output blocks %d",
+                inputPeak_.load() * 100, local ? "local tick" : "rtt", stream_.blockTimeTenths() / 10., missed_.load());
   static_cast<Text*>(g->GetControlWithTag(kMeter))->SetStr(meters);
-  static_cast<IVButtonControl*>(g->GetControlWithTag(kTransport))->SetLabelStr(button);
-  g->GetControlWithTag(kTransport)->SetDisabled(invalidPort || !rateOkay_ || phase == Phase::closing);
+  auto* transport = static_cast<gary::Button*>(g->GetControlWithTag(kTransport));
+  transport->SetLabel(button);
+  transport->SetActive(phase == Phase::live || phase == Phase::reconnecting);
+  transport->SetDisabled(invalidPort || !rateOkay_ || phase == Phase::closing);
   g->GetControlWithTag(kRoleControl)->SetDisabled(phase != Phase::stopped && phase != Phase::failed);
-  const char* recordLabel = "Record";
-  if (take == TakePhase::recording) recordLabel = "Finish take";
-  if (take == TakePhase::saving) recordLabel = "Saving take...";
-  static_cast<IVButtonControl*>(g->GetControlWithTag(kRecord))->SetLabelStr(recordLabel);
-  g->GetControlWithTag(kRecord)->SetDisabled(take == TakePhase::saving ||
-      (take != TakePhase::recording && phase != Phase::live));
+  const char* recordLabel = "record";
+  if (take == TakePhase::recording) recordLabel = "finish take";
+  if (take == TakePhase::saving) recordLabel = "saving take...";
+  auto* record = static_cast<gary::Button*>(g->GetControlWithTag(kRecord));
+  record->SetLabel(recordLabel);
+  record->SetActive(take == TakePhase::recording);
+  record->SetDisabled(take == TakePhase::saving || (take != TakePhase::recording && phase != Phase::live));
 }
 
-void MrtJam::ProcessBlock(sample** inputs, sample** outputs, int frames) {
+void MRTIPlug2Demo::ProcessBlock(sample** inputs, sample** outputs, int frames) {
   // A bounce or freeze runs faster than real time, which no live stream can
   // follow. Pass the track through until playback is real time again.
   offline_ = GetRenderingOffline();
@@ -394,7 +404,7 @@ void MrtJam::ProcessBlock(sample** inputs, sample** outputs, int frames) {
   inputPeak_ = peak;
 }
 
-bool MrtJam::SerializeState(IByteChunk& chunk) const {
+bool MRTIPlug2Demo::SerializeState(IByteChunk& chunk) const {
   chunk.Put(&stateVersion);
   for (int row = 0; row < maxStyles; ++row) {
     const int visible = styleVisible_[row];
@@ -404,7 +414,7 @@ bool MrtJam::SerializeState(IByteChunk& chunk) const {
   return SerializeParams(chunk);
 }
 
-int MrtJam::UnserializeState(const IByteChunk& chunk, int startPos) {
+int MRTIPlug2Demo::UnserializeState(const IByteChunk& chunk, int startPos) {
   int version = 0;
   int position = chunk.Get(&version, startPos);
   if (position < 0 || version != stateVersion) return UnserializeParams(chunk, startPos);
@@ -420,7 +430,7 @@ int MrtJam::UnserializeState(const IByteChunk& chunk, int startPos) {
   return position < 0 ? position : UnserializeParams(chunk, position);
 }
 
-void MrtJam::OnRestoreState() {
+void MRTIPlug2Demo::OnRestoreState() {
   Plugin::OnRestoreState();
   if (auto* g = GetUI()) {
     for (int row = 0; row < maxStyles; ++row) {
@@ -434,7 +444,7 @@ void MrtJam::OnRestoreState() {
 }
 
 #if defined(VST3_API)
-void MrtJam::GetBusName(ERoute direction, int busIdx, int, WDL_String& name) const {
+void MRTIPlug2Demo::GetBusName(ERoute direction, int busIdx, int, WDL_String& name) const {
   if (direction == ERoute::kOutput) name.Set("Output");
   else name.Set(busIdx ? "Sidechain" : "Input");
 }

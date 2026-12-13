@@ -65,7 +65,7 @@ END
 
 IDD_DIALOG_MAIN DIALOG 0, 0, 300, 300
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_MINIMIZEBOX | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "MRT3 Jam"
+CAPTION "MRTIPlug2Demo"
 MENU IDR_MENU1
 FONT 8, "MS Sans Serif"
 BEGIN
@@ -164,7 +164,7 @@ END
 
 // Icon with lowest ID value placed first to ensure application icon
 // remains consistent on all systems.
-IDI_ICON1               ICON                    "MrtJam.ico"
+IDI_ICON1               ICON                    "MRTIPlug2Demo.ico"
 
 /////////////////////////////////////////////////////////////////////////////
 //
@@ -189,8 +189,8 @@ END
 //
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,3,1,0
-PRODUCTVERSION 0,3,1,0
+FILEVERSION 0,5,0,0
+PRODUCTVERSION 0,5,0,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -205,12 +205,12 @@ BEGIN
     BEGIN
         BLOCK "040004e4"
         BEGIN
-            VALUE "FileVersion", "0.3.1"
-            VALUE "ProductVersion", "0.3.1"
-            VALUE "FileDescription", "MRT3 Jam"
-            VALUE "InternalName", "MRT3 Jam"
-            VALUE "ProductName", "MRT3 Jam"
-            VALUE "CompanyName", "Between Two Midnights"
+            VALUE "FileVersion", "0.5.0"
+            VALUE "ProductVersion", "0.5.0"
+            VALUE "FileDescription", "MRTIPlug2Demo"
+            VALUE "InternalName", "MRTIPlug2Demo"
+            VALUE "ProductName", "MRTIPlug2Demo"
+            VALUE "CompanyName", "the collabage patch"
         END
     END
     BLOCK "VarFileInfo"

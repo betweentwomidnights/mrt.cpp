@@ -1,18 +1,18 @@
 #pragma once
-#define PLUG_NAME "MRT3 Jam"
-#define PLUG_MFR "Between Two Midnights"
-#define PLUG_VERSION_HEX 0x00000400
-#define PLUG_VERSION_STR "0.4.0"
-#define PLUG_UNIQUE_ID 'MrtJ'
-#define PLUG_MFR_ID 'BtMn'
+#define PLUG_NAME "MRTIPlug2Demo"
+#define PLUG_MFR "the collabage patch"
+#define PLUG_VERSION_HEX 0x00000500
+#define PLUG_VERSION_STR "0.5.0"
+#define PLUG_UNIQUE_ID 'MRid'
+#define PLUG_MFR_ID 'Tcpa'
 #define PLUG_URL_STR "https://github.com/betweentwomidnights/mrt.cpp"
 #define PLUG_EMAIL_STR ""
-#define PLUG_COPYRIGHT_STR "Between Two Midnights"
-#define PLUG_CLASS_NAME MrtJam
-#define BUNDLE_NAME "MRT3 Jam"
-#define BUNDLE_MFR "betweentwomidnights"
+#define PLUG_COPYRIGHT_STR "Copyright 2026 The Collabage Patch"
+#define PLUG_CLASS_NAME MRTIPlug2Demo
+#define BUNDLE_NAME "MRTIPlug2Demo"
+#define BUNDLE_MFR "the collabage patch"
 #define BUNDLE_DOMAIN "com"
-#define SHARED_RESOURCES_SUBPATH "MRT3 Jam"
+#define SHARED_RESOURCES_SUBPATH "MRTIPlug2Demo"
 // The plug-in adds a stereo sidechain bus, so MRT3 can follow another track.
 #if defined(VST3_API)
 #define PLUG_CHANNEL_IO "2.2-2"
@@ -27,7 +27,7 @@
 #define PLUG_DOES_STATE_CHUNKS 1
 #define PLUG_HAS_UI 1
 #define PLUG_WIDTH 570
-#define PLUG_HEIGHT 447
+#define PLUG_HEIGHT 374
 #define PLUG_FPS 30
 #define PLUG_SHARED_RESOURCES 0
 #define PLUG_HOST_RESIZE 0

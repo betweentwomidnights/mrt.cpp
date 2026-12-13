@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-project(MrtJam VERSION 0.4.0 LANGUAGES C CXX)
+project(MRTIPlug2Demo VERSION 0.5.0 LANGUAGES C CXX)
 if(NOT WIN32)
-  message(FATAL_ERROR "This MRT3 Jam build targets Windows")
+  message(FATAL_ERROR "This MRTIPlug2Demo build targets Windows")
 endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,8 +15,8 @@ target_include_directories(mrt-jam-stream PRIVATE ../include)
 target_link_libraries(mrt-jam-stream PUBLIC winhttp shell32 ole32)
 # The VST3 shares the app's source. It reaches MRT3 through a Darius server,
 # such as gary4local's, so the model never loads inside the host.
-iplug_add_plugin(MrtJam
-  SOURCES MrtJam.cpp MrtJam.h resources/resource.h
+iplug_add_plugin(MRTIPlug2Demo
+  SOURCES MRTIPlug2Demo.cpp MRTIPlug2Demo.h GaryControls.h resources/resource.h
   LINK mrt-jam-stream
   RC_INCLUDE_DIRS "${IPLUG2_DIR}/Examples/IPlugEffect/resources/fonts"
   FORMATS APP VST3)
