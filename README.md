@@ -21,7 +21,7 @@ cmake --build build-cuda -j 4
 
 The depth decoder keeps one GGML graph per RVQ level so CUDA can replay it across frames. Set `GGML_CUDA_DISABLE_GRAPHS=1` before launch to measure direct dispatch with the same build.
 
-For Vulkan, install Vulkan development headers, `glslc`, and the SPIR-V Headers CMake package, then configure with `-DMRT_VULKAN=ON`. Select `--backend vulkan` at runtime. See [the benchmark and profiling commands](docs/BENCHMARKS.md).
+For Vulkan, install Vulkan development headers, `glslc`, and the SPIR-V Headers CMake package, then configure with `-DMRT_VULKAN=ON`. Select `--backend vulkan` at runtime. The runtime sets `GGML_VK_DISABLE_NARROW_MUL_MAT=1` unless it is already set, because GGML's narrow coopmat2 tiles slow streaming SpectroStream on NVIDIA GPUs. Set `MRT_VULKAN_NARROW_MUL_MAT=1` to use those tiles. See [the benchmark and profiling commands](docs/BENCHMARKS.md).
 
 For Darius, see [offline accompaniment and bar-aligned priming](docs/OFFLINE.md), the [native server and C ABI](docs/C_ABI_V1.md), and [runtime packages](docs/DISTRIBUTION.md).
 
