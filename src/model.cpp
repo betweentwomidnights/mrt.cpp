@@ -95,11 +95,13 @@ struct Model::Impl {
     Tokens last{};
     int32_t depth_input = 0;
     bool logits_ready = false;
+    bool cpu = false;
 
     Impl(const std::string & path, const std::string & device, int threads)
         : backend(open_backend(device, threads)),
           weights(backend.get(), path, "mrt3", 413, true),
           allocator(graph_allocator(backend.get())) {
+        cpu = ggml_backend_dev_type(ggml_backend_get_device(backend.get())) == GGML_BACKEND_DEVICE_TYPE_CPU;
         constexpr int tensors = (frame_layers * 3 + depth_layers) * 2 + 2;
         state.reset(ggml_init({tensors * ggml_tensor_overhead(), nullptr, true}));
         auto allocate_cache = [&](auto & caches, int width, int window) {
@@ -202,12 +204,17 @@ struct Model::Impl {
 
     Tensor * feed_forward(ggml_context * ctx, Tensor * x, int hidden, const std::string & name) {
         auto * y = affine(ctx, rms(ctx, x, name + ".pre_norm"), name + ".up", hidden, true);
-        // Match JAX's tanh GELU in F32, including on the GGML CPU backend.
-        auto * cubic = ggml_mul(ctx, ggml_sqr(ctx, y), y);
-        auto * argument = ggml_scale(ctx, ggml_add(ctx, y, ggml_scale(ctx, cubic, 0.044715f)),
-                                     0.7978845608f);
-        auto * gate = ggml_scale_bias(ctx, ggml_tanh(ctx, argument), 0.5f, 0.5f);
-        y = affine(ctx, ggml_mul(ctx, y, gate), name + ".down", x->ne[0], true);
+        if (cpu) {
+            // GGML's CPU GELU uses an FP16 table. Match JAX's tanh GELU in F32.
+            auto * cubic = ggml_mul(ctx, ggml_sqr(ctx, y), y);
+            auto * argument = ggml_scale(ctx, ggml_add(ctx, y, ggml_scale(ctx, cubic, 0.044715f)),
+                                         0.7978845608f);
+            y = ggml_mul(ctx, y, ggml_scale_bias(ctx, ggml_tanh(ctx, argument), 0.5f, 0.5f));
+        } else {
+            // GPU backends evaluate the same tanh GELU in F32 as one kernel.
+            y = ggml_gelu(ctx, y);
+        }
+        y = affine(ctx, y, name + ".down", x->ne[0], true);
         return ggml_add(ctx, x, rms(ctx, y, name + ".post_norm"));
     }
 
