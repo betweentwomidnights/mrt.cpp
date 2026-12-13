@@ -413,6 +413,38 @@ void run_live(httplib::ws::WebSocket & socket, const Paths &paths) {
     exchange_live(socket, stream, style, styles, live, timed);
 }
 
+// What /health reports while an offline render runs, so a client waiting on
+// /render can show progress. Encoding and decoding are single calls with fixed
+// shares; generation advances with each model frame.
+class RenderProgress {
+public:
+    void start() { percent_ = 0; stage_ = MRT_RENDER_ENCODING; active_ = true; }
+    void stop() { active_ = false; }
+
+    static void MRT_CALL update(void *self, uint32_t stage, uint64_t completed, uint64_t total) {
+        auto &progress = *static_cast<RenderProgress *>(self);
+        constexpr int start[]{0, 5, 90}, share[]{5, 85, 10};
+        if (stage > MRT_RENDER_DECODING || total == 0) return;
+        const int percent = start[stage] + static_cast<int>(share[stage] * std::min(completed, total) / total);
+        progress.stage_ = static_cast<int>(stage);
+        int previous = progress.percent_.load();
+        while (percent > previous && !progress.percent_.compare_exchange_weak(previous, percent)) {}
+    }
+
+    // A ",\"progress\":{...}" member for /health, or nothing when idle.
+    std::string member() const {
+        if (!active_) return {};
+        constexpr const char *stages[]{"encoding", "generating", "decoding"};
+        return ",\"progress\":{\"stage\":\"" + std::string(stages[stage_.load()]) +
+               "\",\"percent\":" + std::to_string(percent_.load()) + "}";
+    }
+
+private:
+    std::atomic<bool> active_{false};
+    std::atomic<int> stage_{MRT_RENDER_ENCODING};
+    std::atomic<int> percent_{0};
+};
+
 class OfflineEndpoint {
 public:
     explicit OfflineEndpoint(const Paths &paths) : api_(mrt_get_api(MRT_ABI_VERSION_1)) {
@@ -428,7 +460,7 @@ public:
 
     ~OfflineEndpoint() { api_->context_destroy(context_); }
 
-    void render(const httplib::Request &request, httplib::Response &response) {
+    void render(const httplib::Request &request, httplib::Response &response, RenderProgress &progress) {
         const auto header = request.get_header_value("X-MRT-Settings");
         if (header.empty()) throw std::invalid_argument("provide X-MRT-Settings for the render");
         const auto doc = parse(httplib::decode_uri_component(header));
@@ -457,9 +489,14 @@ public:
         options.prompts = prompts.data();
         options.prompt_count = static_cast<uint32_t>(prompts.size());
 
+        options.progress = &RenderProgress::update;
+        options.callback_user = &progress;
+
         mrt_error_v1 error{sizeof(error)};
         mrt_render_result_v1 result{sizeof(result)};
+        progress.start();
         const auto status = api_->render(context_, &options, &result, &error);
+        progress.stop();
         if (status == MRT_INVALID_ARGUMENT) throw std::invalid_argument(error.message);
         if (status != MRT_OK) throw std::runtime_error(error.message);
         std::unique_ptr<mrt_render_result_v1, decltype(api_->render_result_free)> release(&result, api_->render_result_free);
@@ -503,12 +540,14 @@ int main(int argc, char **argv) {
         Paths paths;
         OfflineEndpoint offline(paths);
         std::atomic<bool> busy{false};
+        RenderProgress progress;
         httplib::Server server;
         server.set_payload_max_length(max_body);
         server.Get("/health", [&](const auto &, auto &response) {
             response.set_content(std::string("{\"service\":\"darius\",\"version\":\"") + MRT_RUNTIME_VERSION +
                 "\",\"busy\":" + (busy ? "true" : "false") +
-                ",\"models\":[{\"id\":\"base\",\"label\":\"MRT3 base\"}],\"offline\":true,\"live\":true}", "application/json");
+                ",\"models\":[{\"id\":\"base\",\"label\":\"MRT3 base\"}],\"offline\":true,\"live\":true" +
+                progress.member() + "}", "application/json");
         });
         server.Get("/props", [&](const auto &, auto &response) { response.set_content(props(), "application/json"); });
         server.Post("/render", [&](const auto &request, auto &response) {
@@ -516,7 +555,7 @@ int main(int argc, char **argv) {
             const Reservation reservation(busy);
             if (!reservation) { response.status = 503; return; }
             try {
-                offline.render(request, response);
+                offline.render(request, response, progress);
             } catch (const std::invalid_argument &exception) {
                 response.status = 400;
                 response.set_content(exception.what(), "text/plain");
