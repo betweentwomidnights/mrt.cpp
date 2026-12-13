@@ -23,6 +23,14 @@ const IColor textColor{255, 237, 243, 238};
 const IColor muted{255, 167, 187, 180};
 const IColor green{255, 169, 237, 173};
 using Text = ITextControl;
+#if defined(VST3_API)
+// The host owns devices and mixing. The plug-in passes its track through,
+// and MRT3 hears either that track or the sidechain.
+constexpr bool hostedPlugin = true;
+#else
+constexpr bool hostedPlugin = false;
+#endif
+constexpr int stateVersion = 1;
 
 int rowTag(int row, RowControl control) { return kRows + row * kRowControls + control; }
 
@@ -88,7 +96,8 @@ public:
 
 MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) {
   GetParam(kModel)->InitEnum("Checkpoint", 0, {"MRT3 base", "DnB LoRA 10%", "DnB LoRA full"});
-  GetParam(kGuitarInput)->InitEnum("Input", 1, {"Input 1", "Input 2", "Stereo"});
+  if (hostedPlugin) GetParam(kGuitarInput)->InitEnum("Channels", 2, {"Left", "Right", "Stereo"});
+  else GetParam(kGuitarInput)->InitEnum("Input", 1, {"Input 1", "Input 2", "Stereo"});
   GetParam(kDelay)->InitEnum("Playout", 0, {"0 ms", "40 ms"});
   GetParam(kDry)->InitDouble("Dry", 0., 0., 100., 1., "%");
   GetParam(kWet)->InitDouble("Wet", 70., 0., 100., 1., "%");
@@ -97,6 +106,10 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
     const auto name = "Style weight " + std::to_string(i + 1);
     GetParam(kStyleWeight + i)->InitInt(name.c_str(), 100, 0, 100, "%");
   }
+  // A quiet source reaches the codec as quiet audio. Raise it until the input
+  // meter peaks near, not over, 100%.
+  GetParam(kInputGain)->InitDouble("Input gain", 0., 0., 24., 0.5, "dB");
+  GetParam(kSource)->InitEnum("Source", 0, {"This track", "Sidechain"});
 
   mMakeGraphicsFunc = [this] { return MakeGraphics(*this, PLUG_WIDTH, PLUG_HEIGHT, PLUG_FPS, GetScaleForScreen(PLUG_WIDTH, PLUG_HEIGHT)); };
   mLayoutFunc = [this](IGraphics* g) {
@@ -116,11 +129,17 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
       g->AttachControl(new IVSwitchControl(IRECT(24, 129, 161, 183), kModel, "Checkpoint", style));
     else
       g->AttachControl(new Text(IRECT(24, 129, 161, 183), "MRT3 base", display));
-    g->AttachControl(new IVSwitchControl(IRECT(169, 129, 278, 183), kGuitarInput, "Guitar input", style));
+    g->AttachControl(new IVSwitchControl(IRECT(169, 129, 278, 183), kGuitarInput, hostedPlugin ? "Channels" : "Guitar input", style));
     g->AttachControl(new IVSwitchControl(IRECT(286, 129, 431, 183), kRole, "Role", style), kRoleControl);
     g->AttachControl(new IVSwitchControl(IRECT(439, 129, 546, 183), kDelay, "Extra delay", style));
-    g->AttachControl(new IVSliderControl(IRECT(24, 193, 273, 247), kDry, "Dry", sliderStyle, false, EDirection::Horizontal));
-    g->AttachControl(new IVSliderControl(IRECT(292, 193, 546, 247), kWet, "Accompaniment", sliderStyle, false, EDirection::Horizontal));
+    if (hostedPlugin)
+      g->AttachControl(new IVSwitchControl(IRECT(24, 193, 190, 247), kSource, "MRT3 hears", style))
+          ->SetTooltip("This track, or the track you pick as this plug-in's sidechain input");
+    else
+      g->AttachControl(new IVSliderControl(IRECT(24, 193, 190, 247), kDry, "Dry", sliderStyle, false, EDirection::Horizontal));
+    g->AttachControl(new IVSliderControl(IRECT(198, 193, 364, 247), kInputGain, "Input gain", sliderStyle, false, EDirection::Horizontal))
+        ->SetTooltip("Raise a quiet source until the input meter peaks near 100%");
+    g->AttachControl(new IVSliderControl(IRECT(372, 193, 546, 247), kWet, "Accompaniment", sliderStyle, false, EDirection::Horizontal));
     g->AttachControl(new IVButtonControl(IRECT(24, 259, 273, 309), [this](IControl*) {
       const auto state = stream_.phase();
       if (state == Phase::live || state == Phase::connecting || state == Phase::reconnecting) {
@@ -170,7 +189,8 @@ MrtJam::MrtJam(const InstanceInfo& info) : Plugin(info, MakeConfig(kParams, 1)) 
       }, "-", buttonStyle.WithLabelText(DEFAULT_LABEL_TEXT.WithSize(20).WithFGColor(background))),
           rowTag(row, kRemoveStyle))->SetTooltip("Remove this style from the mix");
     }
-    g->AttachControl(new Text(IRECT(), "Audio devices in File > Preferences. Takes in Music/MRT3 Jam.", label), kFooter);
+    g->AttachControl(new Text(IRECT(), hostedPlugin ? "Needs a Darius server, such as gary4local's. Takes in Music/MRT3 Jam." :
+        "Audio devices in File > Preferences. Takes in Music/MRT3 Jam.", label), kFooter);
     g->EnableTooltips(true);
     updateStyleRows(*g);
   };
@@ -272,7 +292,8 @@ void MrtJam::OnIdle() {
   const bool invalidPort = !local && !loopbackPort_;
   std::string status = local ? "Local MRT3" : "MRT server at " + endpoint_;
   const char* button = "Start";
-  if (!rateOkay_) status = "Select 48 kHz in File > Preferences";
+  if (!rateOkay_) status = hostedPlugin ? "Set the host's sample rate to 48 kHz" : "Select 48 kHz in File > Preferences";
+  if (offline_) status = "Paused while the host renders offline";
   if (phase == Phase::connecting) { status = local ? "Warming up local MRT3..." : "Connecting to " + endpoint_ + "..."; button = "Cancel"; }
   if (phase == Phase::live) { status = local ? "Live on this computer" : "Live at " + endpoint_; button = "Stop"; }
   if (phase == Phase::reconnecting) { status = "Reconnecting to " + endpoint_ + "..."; button = "Stop"; }
@@ -299,23 +320,33 @@ void MrtJam::OnIdle() {
 }
 
 void MrtJam::ProcessBlock(sample** inputs, sample** outputs, int frames) {
+  // A bounce or freeze runs faster than real time, which no live stream can
+  // follow. Pass the track through until playback is real time again.
+  offline_ = GetRenderingOffline();
+  if (offline_) {
+    for (int channel = 0; channel < 2; ++channel)
+      std::copy_n(inputs[channel], frames, outputs[channel]);
+    return;
+  }
   const auto epoch = stream_.epoch();
   Block received;
   while (stream_.popPlayback(received)) {
     if (epoch && received.epoch == epoch)
       future_[received.sequence % slots] = received;
   }
-  const int source = GetParam(kGuitarInput)->Int();
+  const int channels = GetParam(kGuitarInput)->Int();
+  const auto gain = DBToAmp(GetParam(kInputGain)->Value());
+  sample** source = hostedPlugin && GetParam(kSource)->Int() == 1 ? inputs + 2 : inputs;
   const auto dry = GetParam(kDry)->Value() / 100.;
   const auto wet = GetParam(kWet)->Value() / 100.;
   const unsigned delay = GetParam(kDelay)->Int();
   const auto lead = stream_.lead();
   float peak = inputPeak_.load() * 0.97f;
   for (int i = 0; i < frames; ++i) {
-    sample left = inputs[0][i];
-    sample right = inputs[1][i];
-    if (source == 0) right = left;
-    if (source == 1) left = right;
+    sample left = gain * source[0][i];
+    sample right = gain * source[1][i];
+    if (channels == 0) right = left;
+    if (channels == 1) left = right;
     peak = std::max(peak, static_cast<float>(std::max(std::abs(left), std::abs(right))));
     if (offset_ == 0) {
       if (epoch != epoch_) {
@@ -334,8 +365,13 @@ void MrtJam::ProcessBlock(sample** inputs, sample** outputs, int frames) {
     const int at = 2 * offset_;
     const double wetLeft = playing_ ? playing_->pcm[at] / 32768. : 0.;
     const double wetRight = playing_ ? playing_->pcm[at + 1] / 32768. : 0.;
-    outputs[0][i] = std::clamp(dry * left + wet * wetLeft, -1., 1.);
-    outputs[1][i] = std::clamp(dry * right + wet * wetRight, -1., 1.);
+    if (hostedPlugin) {
+      outputs[0][i] = inputs[0][i] + wet * wetLeft;
+      outputs[1][i] = inputs[1][i] + wet * wetRight;
+    } else {
+      outputs[0][i] = std::clamp(dry * left + wet * wetLeft, -1., 1.);
+      outputs[1][i] = std::clamp(dry * right + wet * wetRight, -1., 1.);
+    }
     if (epoch_ || recordingBlock_) {
       captured_.pcm[at] = static_cast<int16_t>(32767. * std::clamp<double>(left, -1., 1.));
       captured_.pcm[at + 1] = static_cast<int16_t>(32767. * std::clamp<double>(right, -1., 1.));
@@ -357,3 +393,49 @@ void MrtJam::ProcessBlock(sample** inputs, sample** outputs, int frames) {
   }
   inputPeak_ = peak;
 }
+
+bool MrtJam::SerializeState(IByteChunk& chunk) const {
+  chunk.Put(&stateVersion);
+  for (int row = 0; row < maxStyles; ++row) {
+    const int visible = styleVisible_[row];
+    chunk.Put(&visible);
+    chunk.PutStr(prompts_[row].text.c_str());
+  }
+  return SerializeParams(chunk);
+}
+
+int MrtJam::UnserializeState(const IByteChunk& chunk, int startPos) {
+  int version = 0;
+  int position = chunk.Get(&version, startPos);
+  if (position < 0 || version != stateVersion) return UnserializeParams(chunk, startPos);
+  for (int row = 0; row < maxStyles && position >= 0; ++row) {
+    int visible = 0;
+    WDL_String text;
+    position = chunk.Get(&visible, position);
+    if (position >= 0) position = chunk.GetStr(text, position);
+    if (position < 0) break;
+    styleVisible_[row] = visible != 0;
+    prompts_[row].text = text.Get();
+  }
+  return position < 0 ? position : UnserializeParams(chunk, position);
+}
+
+void MrtJam::OnRestoreState() {
+  Plugin::OnRestoreState();
+  if (auto* g = GetUI()) {
+    for (int row = 0; row < maxStyles; ++row) {
+      auto* field = static_cast<PromptField*>(g->GetControlWithTag(rowTag(row, kPromptField)));
+      field->SetStr(prompts_[row].text.c_str());
+      field->SetDirty(false);
+    }
+    updateStyleRows(*g);
+  }
+  publishStyles();
+}
+
+#if defined(VST3_API)
+void MrtJam::GetBusName(ERoute direction, int busIdx, int, WDL_String& name) const {
+  if (direction == ERoute::kOutput) name.Set("Output");
+  else name.Set(busIdx ? "Sidechain" : "Input");
+}
+#endif

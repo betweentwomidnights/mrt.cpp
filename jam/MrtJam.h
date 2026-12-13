@@ -3,7 +3,10 @@
 #include "SparkStream.h"
 #include "TakeRecorder.h"
 
-enum Params { kModel, kGuitarInput, kDelay, kDry, kWet, kRole, kStyleWeight, kParams = kStyleWeight + mrtjam::maxStyles };
+enum Params {
+  kModel, kGuitarInput, kDelay, kDry, kWet, kRole, kStyleWeight,
+  kInputGain = kStyleWeight + mrtjam::maxStyles, kSource, kParams
+};
 
 class MrtJam final : public iplug::Plugin {
 public:
@@ -11,6 +14,12 @@ public:
   void ProcessBlock(iplug::sample** inputs, iplug::sample** outputs, int frames) override;
   void OnReset() override;
   void OnIdle() override;
+  bool SerializeState(iplug::IByteChunk& chunk) const override;
+  int UnserializeState(const iplug::IByteChunk& chunk, int startPos) override;
+  void OnRestoreState() override;
+#if defined(VST3_API)
+  void GetBusName(iplug::ERoute direction, int busIdx, int nBuses, WDL_String& name) const override;
+#endif
 private:
   void updateStyleRows(iplug::igraphics::IGraphics& graphics);
   void publishStyles();
@@ -27,6 +36,7 @@ private:
   std::array<mrtjam::Block, mrtjam::slots> future_{};
   std::atomic<int> missed_{0};
   std::atomic<bool> rateOkay_{false};
+  std::atomic<bool> offline_{false};
   std::atomic<float> inputPeak_{0};
   uint32_t epoch_ = 0;
   uint32_t sequence_ = 0;
