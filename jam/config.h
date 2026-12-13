@@ -1,8 +1,8 @@
 #pragma once
 #define PLUG_NAME "MRT3 Jam"
 #define PLUG_MFR "Between Two Midnights"
-#define PLUG_VERSION_HEX 0x00000301
-#define PLUG_VERSION_STR "0.3.1"
+#define PLUG_VERSION_HEX 0x00000400
+#define PLUG_VERSION_STR "0.4.0"
 #define PLUG_UNIQUE_ID 'MrtJ'
 #define PLUG_MFR_ID 'BtMn'
 #define PLUG_URL_STR "https://github.com/betweentwomidnights/mrt.cpp"
@@ -13,19 +13,26 @@
 #define BUNDLE_MFR "betweentwomidnights"
 #define BUNDLE_DOMAIN "com"
 #define SHARED_RESOURCES_SUBPATH "MRT3 Jam"
+// The plug-in adds a stereo sidechain bus, so MRT3 can follow another track.
+#if defined(VST3_API)
+#define PLUG_CHANNEL_IO "2.2-2"
+#else
 #define PLUG_CHANNEL_IO "2-2"
+#endif
 #define PLUG_LATENCY 0
 #define PLUG_TYPE 0
 #define PLUG_DOES_MIDI_IN 0
 #define PLUG_DOES_MIDI_OUT 0
 #define PLUG_DOES_MPE 0
-#define PLUG_DOES_STATE_CHUNKS 0
+#define PLUG_DOES_STATE_CHUNKS 1
 #define PLUG_HAS_UI 1
 #define PLUG_WIDTH 570
 #define PLUG_HEIGHT 447
 #define PLUG_FPS 30
 #define PLUG_SHARED_RESOURCES 0
 #define PLUG_HOST_RESIZE 0
+#define VST3_SUBCATEGORY "Fx"
+
 #define APP_NUM_CHANNELS 2
 #define APP_N_VECTOR_WAIT 0
 #define APP_MULT 1

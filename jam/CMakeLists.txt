@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MrtJam VERSION 0.3.1 LANGUAGES C CXX)
+project(MrtJam VERSION 0.4.0 LANGUAGES C CXX)
 if(NOT WIN32)
   message(FATAL_ERROR "This MRT3 Jam build targets Windows")
 endif()
@@ -13,10 +13,12 @@ add_library(mrt-jam-stream STATIC SparkStream.cpp LocalStream.cpp TakeRecorder.c
 target_compile_definitions(mrt-jam-stream PRIVATE NOMINMAX)
 target_include_directories(mrt-jam-stream PRIVATE ../include)
 target_link_libraries(mrt-jam-stream PUBLIC winhttp shell32 ole32)
+# The VST3 shares the app's source. It reaches MRT3 through a Darius server,
+# such as gary4local's, so the model never loads inside the host.
 iplug_add_plugin(MrtJam
   SOURCES MrtJam.cpp MrtJam.h resources/resource.h
-  FORMATS APP)
-target_include_directories(MrtJam-app PRIVATE "${IPLUG2_DIR}/Examples/IPlugEffect/resources/fonts")
-target_link_libraries(MrtJam-app PRIVATE mrt-jam-stream)
+  LINK mrt-jam-stream
+  RC_INCLUDE_DIRS "${IPLUG2_DIR}/Examples/IPlugEffect/resources/fonts"
+  FORMATS APP VST3)
 add_executable(mrt-jam-probe Probe.cpp)
 target_link_libraries(mrt-jam-probe PRIVATE mrt-jam-stream)

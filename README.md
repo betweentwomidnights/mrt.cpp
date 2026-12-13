@@ -27,9 +27,9 @@ For Darius, see [offline accompaniment and bar-aligned priming](docs/OFFLINE.md)
 
 ## Jam on Windows
 
-MRT3 Jam is a standalone iPlug2 app for playing through an ASIO interface. By default it connects to the Darius service that gary4local runs on port 8008. To play through the Spark `mrt-live` service and SSH tunnel used by the browser interface below, set `MRT_JAM_PORT` to `8765` before launching Jam.
+MRT3 Jam is an iPlug2 app for playing through an ASIO interface, and a VST3 effect for DAWs. By default it connects to the Darius service that gary4local runs on port 8008. To play through the Spark `mrt-live` service and SSH tunnel used by the browser interface below, set `MRT_JAM_PORT` to `8765` before launching Jam.
 
-Build with Visual Studio 2022 and the Desktop development with C++ workload.
+Build with Visual Studio 2022 and the Desktop development with C++ workload. Jam uses the same iPlug2 fork and revision as sa3.cpp-iplug2-demo. The VST3 also needs the VST3 SDK, which iPlug2's `download-iplug-sdks.sh` fetches from Git Bash, or which you can copy from another checkout of the same fork.
 
 ```powershell
 git submodule update --init jam/vendor/iPlug2
@@ -37,6 +37,10 @@ cmake -S jam -B build-jam -G 'Visual Studio 17 2022' -A x64
 cmake --build build-jam --config Release
 & .\build-jam\out\MrtJam.exe
 ```
+
+The build also writes `build-jam\out\MrtJam.vst3`. Copy that folder into `C:\Program Files\Common Files\VST3`. The plug-in always connects to a Darius server, such as gary4local's on port 8008, so MRT3 never loads inside the DAW. Run the host at 48 kHz. **MRT3 hears** picks the source: the track the plug-in sits on, or its sidechain input. With **Sidechain**, put Jam on its own track and choose the source track in the device's sidechain menu. In Ableton Live, that menu also chooses Pre FX, Post FX or Post Mixer. The plug-in passes its own track through and adds the accompaniment. It pauses while the host bounces or freezes. Prompts and controls are saved with the project.
+
+**Input gain** applies to what MRT3 hears in both builds. Raise it until the input meter peaks near 100%. A quiet microphone can leave the model too little to follow.
 
 Under **File > Preferences**, choose ASIO, your interface, and 48 kHz. For a guitar plugged into the Focusrite's second jack, keep **Guitar input** on **Input 2**. Pick a checkpoint and the accompaniment **Role**, then click **Start**. **Drums** is the default. Try short prompts such as `roomy acoustic drums`, `liquid drum and bass`, or `laid-back and dusty`. For something like `warm Rhodes chords`, pick **Other** or a role that includes it.
 
