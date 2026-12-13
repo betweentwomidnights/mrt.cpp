@@ -8,9 +8,9 @@ enum Params {
   kInputGain = kStyleWeight + mrtjam::maxStyles, kSource, kParams
 };
 
-class MrtJam final : public iplug::Plugin {
+class DariusInThePlug final : public iplug::Plugin {
 public:
-  explicit MrtJam(const iplug::InstanceInfo& info);
+  explicit DariusInThePlug(const iplug::InstanceInfo& info);
   void ProcessBlock(iplug::sample** inputs, iplug::sample** outputs, int frames) override;
   void OnReset() override;
   void OnIdle() override;

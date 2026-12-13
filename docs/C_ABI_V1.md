@@ -12,7 +12,7 @@ For each tick, call `reply` to take one accompaniment block, then call `advance`
 
 Serialize calls on a worker and send PCM to and from the audio callback via queues. To change styles, use `encode_style` on a context owned by a style worker and pass the 12 resulting tokens to `set_style` on the inference worker. Call `set_style` with a null token pointer and a count of zero to clear the style. Pass the byte size in `mrt_stream_timing_v1.size` to receive codec encode, transformer, and codec decode durations in microseconds. A failed argument check leaves the tick available to retry. A runtime failure during `advance` requires a new stream.
 
-Standalone Jam uses `/stream` for the Spark and this table for its [opt-in local mode](../README.md#run-jam-on-this-computer). Both paths use the same causal engine and playout timing.
+The standalone darius-in-the-plug app uses `/stream` for the Spark and this table for its [opt-in local mode](../README.md#run-darius-in-the-plug-on-this-computer). Both paths use the same causal engine and playout timing.
 
 ## Native server
 

@@ -27,7 +27,7 @@ struct HttpHandle {
 class Socket {
 public:
   explicit Socket(uint16_t port) {
-    session_.value = WinHttpOpen(L"MRT3 Jam", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    session_.value = WinHttpOpen(L"darius-in-the-plug", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                 nullptr, nullptr, 0);
     if (!session_.value) fail("Open WinHTTP", GetLastError());
     WinHttpSetTimeouts(session_.value, 3000, 3000, 3000, 10000);
