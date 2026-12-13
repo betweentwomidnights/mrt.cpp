@@ -3,9 +3,11 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 
 #ifdef MRT_COLOCATED_BACKENDS
 #include <filesystem>
@@ -27,9 +29,33 @@ std::string_view backend_device_name(std::string_view name) {
     return {};
 }
 
+namespace {
+
+// GGML v1.2.0 sends 5-8 column matmuls on coopmat2 Vulkan devices to narrow
+// tiles (llama.cpp#31990). That roughly doubled SpectroStream's per-block
+// encode time on an RTX 5070 and slowed decode by about 40%. The previous
+// matrix-vector path is also slightly faster for the transformer. GGML only
+// checks whether the variable exists, so MRT_VULKAN_NARROW_MUL_MAT=1 opts back
+// in. GGML reads this when it creates a device.
+void default_vulkan_matmul_tiles() {
+    if (std::getenv("GGML_VK_DISABLE_NARROW_MUL_MAT")) return;
+    if (const char * narrow = std::getenv("MRT_VULKAN_NARROW_MUL_MAT"); narrow && std::string_view(narrow) == "1") return;
+#ifdef _WIN32
+    const int result = _putenv_s("GGML_VK_DISABLE_NARROW_MUL_MAT", "1");
+#else
+    const int result = setenv("GGML_VK_DISABLE_NARROW_MUL_MAT", "1", 0);
+#endif
+    if (result != 0) {
+        throw std::runtime_error("could not configure Vulkan matmul tiles");
+    }
+}
+
+}  // namespace
+
 void load_backends() {
     static std::once_flag backends;
     std::call_once(backends, [] {
+        default_vulkan_matmul_tiles();
 #ifdef MRT_COLOCATED_BACKENDS
         // A host can load mrt-runtime.dll from outside the executable directory.
         static const wchar_t module_anchor = 0;
