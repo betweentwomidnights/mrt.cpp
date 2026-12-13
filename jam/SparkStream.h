@@ -14,7 +14,8 @@ constexpr int sampleRate = 48000;
 constexpr int framesPerPacket = 1920;
 constexpr int samplesPerPacket = 2 * framesPerPacket;
 constexpr unsigned slots = 16;
-constexpr uint16_t defaultLoopbackPort = 8765;
+// gary4local runs Darius on 8008. The Spark bridge in web/ listens on 8765.
+constexpr uint16_t defaultLoopbackPort = 8008;
 using StereoPacket = std::array<int16_t, samplesPerPacket>;
 
 struct Block {
