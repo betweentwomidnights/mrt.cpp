@@ -2,20 +2,137 @@ name: Darius Windows packages
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild_ggml_cuda:
+        description: compile ggml-cuda even if a build with the same key already exists
+        required: false
+        type: boolean
+        default: false
   push:
     branches: ['release/darius-*']
   release:
     types: [published]
 
 permissions:
+  # Finding and downloading a ggml-cuda build kept by an earlier run.
+  actions: read
   contents: read
+  # Provenance for reused ggml-cuda builds:
+  # `gh attestation verify ggml-cuda.dll -R betweentwomidnights/mrt.cpp`
+  id-token: write
+  attestations: write
 
 jobs:
-  package:
+  # Every CUDA architecture in ggml's portable default takes well over an hour to
+  # compile on a hosted runner, and the result depends only on what
+  # `ci/build-ggml-cuda.ps1 -PrintKey` names. The first run for a key keeps its
+  # build as an attested artifact; later runs with the same key, the release
+  # included, package that same DLL. sa3.cpp, yuey.cpp, stems.cpp and
+  # audiocraft.cpp release the same way.
+  ggml-cuda:
+    name: windows-x64 ggml-cuda
+    # Pinned for the CUDA toolkit's Visual Studio 2022 integration. The package
+    # job must use the same image so both see the same compiler.
     runs-on: windows-2022
-    timeout-minutes: 180
+    timeout-minutes: 240
     env:
-      CUDA_VERSION: 12.8.1
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      CUDA_TOOLKIT_VERSION: 12.8.1
+    outputs:
+      artifact: ${{ steps.find.outputs.artifact }}
+      run-id: ${{ steps.find.outputs.run-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG || github.ref }}
+          submodules: recursive
+
+      # Artifacts rather than actions/cache: a cache from a release branch can't
+      # be restored on a tag, and one unused for 7 days is evicted. Forks can name
+      # artifacts anything, so only this repository's runs count, and the
+      # package job checks the attestation of what it downloads.
+      - name: Look for an existing build
+        id: find
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD: ${{ inputs.rebuild_ggml_cuda }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          $key = ./ci/build-ggml-cuda.ps1 -PrintKey
+          if ($LASTEXITCODE -ne 0 -or -not $key) { throw "could not compute the ggml-cuda key" }
+          $artifact = "ggml-cuda-$key"
+          $runId = ""
+          if ($env:REBUILD -ne 'true') {
+            $found = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=100" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw "could not list artifacts" }
+            $match = $found.artifacts |
+              Where-Object { -not $_.expired -and "$($_.workflow_run.head_repository_id)" -eq $env:REPOSITORY_ID } |
+              Sort-Object created_at -Descending | Select-Object -First 1
+            if ($match) { $runId = "$($match.workflow_run.id)" }
+          }
+          if ($runId) {
+            Write-Host "reusing $artifact from run $runId"
+            "found=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "no build of $artifact to reuse; compiling"
+            $runId = $env:GITHUB_RUN_ID
+          }
+          "artifact=$artifact" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "run-id=$runId" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # The full toolkit rather than network sub-packages, so the build sees
+      # the same toolkit layout as a developer machine.
+      - name: Cache CUDA toolkit
+        if: steps.find.outputs.found != 'true'
+        id: cache-cuda
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA
+          key: cuda-${{ env.CUDA_TOOLKIT_VERSION }}-windows-2022
+
+      - name: Install CUDA toolkit
+        if: steps.find.outputs.found != 'true' && steps.cache-cuda.outputs.cache-hit != 'true'
+        uses: Jimver/cuda-toolkit@v0.2.30
+        with:
+          cuda: ${{ env.CUDA_TOOLKIT_VERSION }}
+
+      # A cache hit skips the installer, which is what normally sets these.
+      - name: Point at the CUDA toolkit
+        if: steps.find.outputs.found != 'true'
+        shell: pwsh
+        run: |
+          $cuda = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          "CUDA_PATH=$cuda" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cuda\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Compile ggml-cuda
+        if: steps.find.outputs.found != 'true'
+        shell: pwsh
+        # Outside the checkout: the nested build tree can exceed MSBuild's path limit.
+        run: ./ci/build-ggml-cuda.ps1 -BuildDir "$env:RUNNER_TEMP/ggml-cuda-build" -OutDir ggml-cuda-bundle
+
+      # Branch builds too: this build can end up in a later release.
+      - name: Attest the build
+        if: steps.find.outputs.found != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'ggml-cuda-bundle/*.dll'
+
+      - name: Keep the build
+        if: steps.find.outputs.found != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.find.outputs.artifact }}
+          path: ggml-cuda-bundle/
+          retention-days: 90
+          if-no-files-found: error
+
+  package:
+    needs: ggml-cuda
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
       VULKAN_VERSION: 1.4.350.0
       RELEASE_TAG: ${{ github.event.release.tag_name }}
     steps:
@@ -26,9 +143,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: Jimver/cuda-toolkit@v0.2.30
+
+      # Outside the checkout: release packages require a clean source tree.
+      - name: Fetch ggml-cuda
+        uses: actions/download-artifact@v4
         with:
-          cuda: ${{ env.CUDA_VERSION }}
+          name: ${{ needs.ggml-cuda.outputs.artifact }}
+          path: ${{ runner.temp }}/ggml-cuda-bundle
+          run-id: ${{ needs.ggml-cuda.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      # A build kept by another run must come from this repository's Windows
+      # release workflow. One compiled earlier in this run needs no such proof.
+      - name: Check where ggml-cuda came from
+        if: needs.ggml-cuda.outputs.run-id != github.run_id
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          foreach ($dll in Get-ChildItem "$env:RUNNER_TEMP/ggml-cuda-bundle" -Filter *.dll) {
+            gh attestation verify $dll.FullName --repo $env:GITHUB_REPOSITORY `
+              --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/release-windows.yml"
+            if ($LASTEXITCODE -ne 0) { throw "$($dll.Name) has no attestation from this repository's Windows release workflow" }
+          }
+
       - name: Install Vulkan SDK
         shell: pwsh
         run: |
@@ -41,6 +179,8 @@ jobs:
           $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
           "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
           "$sdk\Bin" >> $env:GITHUB_PATH
+      # Backends load at run time, so with a prebuilt ggml-cuda nothing else in
+      # the build refers to CUDA, and MRT_CUDA is off.
       - name: Build MusicCoCa dependencies and native runtime
         shell: pwsh
         run: |
@@ -50,9 +190,9 @@ jobs:
           # The nested Vulkan shader project can exceed MSBuild's path limit.
           $build = Join-Path $env:RUNNER_TEMP 'mrt-build'
           ./ci/windows-dependencies.ps1 -Directory $deps
-          cmake -S . -B $build -G 'Visual Studio 17 2022' -A x64 -T 'cuda=12.8' `
-            -DMRT_CUDA=ON -DMRT_VULKAN=ON -DMRT_BUILD_TESTS=ON -DMRT_MUSICCOCA=ON `
-            -DGGML_CUDA_GRAPHS=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON `
+          cmake -S . -B $build -G 'Visual Studio 17 2022' -A x64 `
+            -DMRT_CUDA=OFF -DMRT_VULKAN=ON -DMRT_BUILD_TESTS=ON -DMRT_MUSICCOCA=ON `
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON `
             "-DMRT_LITERT_INCLUDE_DIR=$deps/litert" "-DMRT_LITERT_LIBRARY=$deps/LiteRt.lib" `
             "-DMRT_SENTENCEPIECE_INCLUDE_DIR=$deps/sentencepiece/src" `
             "-DMRT_SENTENCEPIECE_LIBRARY=$deps/sentencepiece-build/src/Release/sentencepiece.lib"
@@ -67,7 +207,7 @@ jobs:
           $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v' + (& "$build/bin/Release/darius-server.exe" --version) }
           ./ci/package-windows.ps1 -Version $tag -BuildDirectory $build -LiteRtDll "$deps/libLiteRt.dll" `
             -LiteRtLicense "$deps/litert/LICENSE" -SentencePieceLicense "$deps/sentencepiece/LICENSE" `
-            -Development:(!$env:RELEASE_TAG)
+            -PrebuiltCuda "$env:RUNNER_TEMP/ggml-cuda-bundle" -Development:(!$env:RELEASE_TAG)
       - uses: actions/upload-artifact@v4
         with:
           name: darius-windows-x64

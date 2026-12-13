@@ -6,6 +6,9 @@ param(
     [Parameter(Mandatory)][string]$LiteRtLicense,
     [Parameter(Mandatory)][string]$SentencePieceLicense,
     [string]$OutputDirectory = 'dist',
+    # A folder from ci/build-ggml-cuda.ps1: ggml-cuda.dll, the CUDA runtime it
+    # needs and BUNDLE-INFO.json. The build itself then has MRT_CUDA off.
+    [string]$PrebuiltCuda = '',
     [switch]$Development
 )
 
@@ -23,12 +26,30 @@ if (!$Development -and $dirty) { throw 'Release packages require a clean source 
 if (!$Development -and !(Test-Path -LiteralPath (Join-Path $root 'LICENSE'))) {
     throw 'The gary4local packaging contract requires the project LICENSE'
 }
-foreach ($option in @('GGML_BACKEND_DL','GGML_CPU_ALL_VARIANTS','MRT_CUDA','MRT_VULKAN','MRT_MUSICCOCA','MRT_BUILD_TESTS')) {
+$required = @('GGML_BACKEND_DL','GGML_CPU_ALL_VARIANTS','MRT_VULKAN','MRT_MUSICCOCA','MRT_BUILD_TESTS')
+if (!$PrebuiltCuda) { $required += 'MRT_CUDA' }
+foreach ($option in $required) {
     if (!($cache -match "^${option}:BOOL=ON$")) { throw "$option must be ON for the split runtime packages" }
 }
 if (!($cache -match '^GGML_NATIVE:BOOL=OFF$')) { throw 'GGML_NATIVE must be OFF for packaging' }
 if (!$Development -and ($cache -match '^CMAKE_CUDA_ARCHITECTURES:(STRING|UNINITIALIZED)=.+$')) {
     throw 'Release CUDA packages must use GGML portable architecture defaults'
+}
+if ($PrebuiltCuda) {
+    # The bundle must be the one this checkout would build: same pin, toolkit,
+    # compiler and configure flags, which is exactly what its key records.
+    if ($cache -match '^MRT_CUDA:BOOL=ON$') { throw 'With -PrebuiltCuda the build must have MRT_CUDA off' }
+    $cudaSource = (Resolve-Path -LiteralPath $PrebuiltCuda).Path
+    $bundle = Get-Content -Raw -LiteralPath (Join-Path $cudaSource 'BUNDLE-INFO.json') | ConvertFrom-Json
+    $env:CUDA_TOOLKIT_VERSION = $bundle.cuda
+    $expected = & (Join-Path $PSScriptRoot 'build-ggml-cuda.ps1') -PrintKey
+    if ($LASTEXITCODE -ne 0 -or !$expected) { throw 'Could not compute the ggml-cuda key' }
+    if ($bundle.key -ne $expected) { throw "The ggml-cuda bundle is $($bundle.key), but this checkout builds $expected" }
+    Copy-Item -LiteralPath (Join-Path $cudaSource 'ggml-cuda.dll') -Destination $bin -Force
+    $cudaEula = Join-Path $cudaSource 'NVIDIA-CUDA-EULA.txt'
+} else {
+    $cudaSource = Join-Path $env:CUDA_PATH 'bin'
+    $cudaEula = Join-Path $env:CUDA_PATH 'EULA.txt'
 }
 
 $ctest = ($cache | Select-String '^CMAKE_CTEST_COMMAND:INTERNAL=(.+)$').Matches.Groups[1].Value
@@ -42,6 +63,10 @@ if ($LASTEXITCODE -ne 0) { throw 'The runtime contract tests failed' }
 $instance = ($cache | Select-String '^CMAKE_GENERATOR_INSTANCE:INTERNAL=(.+)$').Matches.Groups[1].Value
 $redistVersion = (Get-Content -Raw -LiteralPath (Join-Path $instance 'VC/Auxiliary/Build/Microsoft.VCRedistVersion.default.txt')).Trim()
 $redist = Join-Path $instance "VC/Redist/MSVC/$redistVersion/x64"
+if ($PrebuiltCuda -and [int]($redistVersion -split '\.')[1] -lt [int]($bundle.msvc_toolset -split '\.')[1]) {
+    # The runtime shipped must be at least as new as every compiler involved.
+    throw "The ggml-cuda bundle needs a 14.$(($bundle.msvc_toolset -split '\.')[1]) VC runtime; this build ships $redistVersion"
+}
 $assets = @('darius-server.exe','mrt-generate.exe','mrt-musiccoca.exe','mrt-runtime.dll','ggml.dll','ggml-base.dll')
 $cpu = Get-ChildItem -LiteralPath $bin -Filter 'ggml-cpu-*.dll'
 if (@($cpu).Count -lt 2) { throw 'The core package must include portable CPU variants' }
@@ -80,6 +105,13 @@ $buildInfo = [ordered]@{
     platform = 'windows-x64'; backends = @('cuda','vulkan'); vc_redist = $redistVersion; tests_run = $true
     built_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
 }
+if ($PrebuiltCuda) {
+    # The release attestation covers the zips. The one on ggml-cuda.dll itself
+    # belongs to the run named here.
+    $buildInfo.ggml_cuda_key = $bundle.key
+    $buildInfo.ggml_cuda_built_by_run = $bundle.run_id
+    $buildInfo.ggml_cuda_built_from_commit = $bundle.source_commit
+}
 $buildInfo | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $core 'BUILD-INFO.json') -Encoding utf8
 
 $prefix = if ($Development) { "darius-$Version-windows-x64-dev" } else { "darius-$Version-windows-x64" }
@@ -92,9 +124,9 @@ foreach ($name in @('core','cuda','vulkan','standalone')) {
         Copy-Item -LiteralPath $core -Destination $all -Recurse
         Copy-Item -LiteralPath (Join-Path $bin 'ggml-cuda.dll'),(Join-Path $bin 'ggml-vulkan.dll') -Destination $all
         foreach ($dll in @('cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
-            Copy-Item -LiteralPath (Join-Path $env:CUDA_PATH "bin/$dll") -Destination $all
+            Copy-Item -LiteralPath (Join-Path $cudaSource $dll) -Destination $all
         }
-        Copy-Item -LiteralPath (Join-Path $env:CUDA_PATH 'EULA.txt') -Destination (Join-Path $all 'NVIDIA-CUDA-EULA.txt')
+        Copy-Item -LiteralPath $cudaEula -Destination (Join-Path $all 'NVIDIA-CUDA-EULA.txt')
         $all
     } else {
         $backend = Join-Path $stage $name
