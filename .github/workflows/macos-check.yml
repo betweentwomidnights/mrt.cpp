@@ -2,9 +2,10 @@ name: Darius macOS build
 
 # Builds and tests the Apple Silicon package. When the Developer ID and notary
 # secrets are available (not on pull requests from forks), it is also signed and
-# notarized, the same way sa3.cpp's macOS release is. The release archive itself
-# is still built on a Mac with ci/package-macos.py --require-signing and attached
-# by hand; see docs/DISTRIBUTION.md.
+# notarized, the same way sa3.cpp's macOS release is. A published release builds
+# its tag, must be signed, and attaches the archive and SHA256SUMS-macos to the
+# release. If no hosted runner picks that up, a dispatch with release_tag set
+# does the same on the maintainer's Mac.
 on:
   workflow_dispatch:
     inputs:
@@ -14,7 +15,14 @@ on:
         type: choice
         options: [hosted, self-hosted]
         default: hosted
+      release_tag:
+        description: a published release to build and attach the signed archive to, such as v0.3.0; empty for a check
+        required: false
+        type: string
+        default: ''
   pull_request:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -30,11 +38,13 @@ jobs:
     timeout-minutes: ${{ inputs.macos_runner == 'self-hosted' && 180 || 90 }}
     env:
       SELF_HOSTED: ${{ inputs.macos_runner == 'self-hosted' }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
       # Whether the Developer ID and notary secrets exist, without exposing them to every step.
       HAVE_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.APPLE_NOTARY_KEY_P8 != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.RELEASE_TAG || github.ref }}
           submodules: recursive
       # A self-hosted Mac uses its own python3 and Ninja.
       - uses: actions/setup-python@v5
@@ -89,6 +99,10 @@ jobs:
           args=(--build-dir "$RUNNER_TEMP/mrt-build" --output-dir dist-macos)
           [ "$SELF_HOSTED" = true ] || args+=(--allow-no-metal)
           [ "$HAVE_SIGNING" = true ] && args+=(--require-signing)
+          if [ -n "$RELEASE_TAG" ]; then
+            [ "$HAVE_SIGNING" = true ] || { echo "a release archive must be signed and notarized"; exit 1; }
+            args+=(--tag "$RELEASE_TAG")
+          fi
           python3 ci/package-macos.py "${args[@]}"
           (cd dist-macos && shasum -a 256 -c SHA256SUMS-macos)
           echo "PACKAGE_KIND=$([ "$HAVE_SIGNING" = true ] && echo signed || echo unsigned)" >> "$GITHUB_ENV"
@@ -109,3 +123,22 @@ jobs:
             dist-macos/*.zip
             dist-macos/SHA256SUMS-macos
           if-no-files-found: error
+
+  attach-release:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: darius-macos-arm64-signed
+          path: dist-macos
+      - name: Attach the checked archive to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          (cd dist-macos && sha256sum -c SHA256SUMS-macos)
+          gh release upload "$RELEASE_TAG" dist-macos/*.zip dist-macos/SHA256SUMS-macos --repo "$GITHUB_REPOSITORY"

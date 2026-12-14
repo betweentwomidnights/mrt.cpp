@@ -29,7 +29,9 @@ from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEPLOYMENT_TARGET = '13.3'
+# LiteRT's dylib is built for macOS 14 (minos 14.0) although its wheel is tagged
+# macosx_12_0, so the package cannot run on anything older.
+DEPLOYMENT_TARGET = '14.0'
 LITERT_REVISION = '28e1e805d5abc7ecd1951f8cf0fbde739cd6f709'
 SPM_REVISION = '31646a467d2051eb904e0b45de3a73e91fe1c1e3'
 # The SHA-256 digest and file path of the LiteRT 2.4.1 PyPI release for Apple Silicon.
