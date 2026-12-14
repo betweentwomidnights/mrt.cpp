@@ -204,17 +204,17 @@ def main():
         binaries = list(TOOLS) + ['libmrt-runtime.dylib', 'libLiteRt.dylib']
         for tool in binaries:
             shutil.copy2(binary / tool, stage)
-        # Each GGML library under its soname, which is what the binaries import.
-        # On macOS that name is a symlink to the fully versioned file; copy2
-        # follows it.
-        for file in sorted(build.rglob('libggml*.0.dylib')):
-            if deps in file.parents or not re.fullmatch(r'libggml[-a-z]*\.0\.dylib', file.name):
+        # Each GGML library under its soname (libggml-metal.1.dylib for GGML
+        # 1.x), which is what the binaries import. On macOS that name is a
+        # symlink to the fully versioned file; copy2 follows it.
+        for file in sorted(build.rglob('libggml*.dylib')):
+            if deps in file.parents or not re.fullmatch(r'libggml[-a-z]*\.\d+\.dylib', file.name):
                 continue
             if file.name in binaries:
                 raise RuntimeError(f'two builds of {file.name}')
             shutil.copy2(file, stage / file.name)
             binaries.append(file.name)
-        if 'libggml-metal.0.dylib' not in binaries:
+        if not any(re.fullmatch(r'libggml-metal\.\d+\.dylib', name) for name in binaries):
             raise RuntimeError('the Metal backend was not built')
         metallibs = ['default.metallib', 'default-bf16.metallib']
         if (binary / 'ggml-tensor.metallib').is_file():
