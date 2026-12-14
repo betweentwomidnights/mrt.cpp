@@ -1,4 +1,4 @@
-"""Build the flat Linux Darius core and Vulkan archives on Ubuntu 24.04."""
+"""Build the flat Linux darius core and Vulkan archives on Ubuntu 24.04."""
 
 import argparse
 import hashlib

@@ -438,7 +438,7 @@ void exchange_live(httplib::ws::WebSocket &socket, mrt::EarlyStream &stream, Sty
         }
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
-        socket.send(std::string("{\"type\":\"error\",\"message\":\"Darius could not continue streaming\"}"));
+        socket.send(std::string("{\"type\":\"error\",\"message\":\"darius could not continue streaming\"}"));
     }
 }
 
@@ -639,18 +639,18 @@ int main(int argc, char **argv) {
             } catch (const std::exception &exception) {
                 response.status = 500;
                 std::cerr << exception.what() << '\n';
-                response.set_content("Darius could not render this audio", "text/plain");
+                response.set_content("darius could not render this audio", "text/plain");
             }
         });
         server.WebSocket("/stream", [&](const httplib::Request &request, httplib::ws::WebSocket &socket) {
             if (!local_origin(request)) { socket.close(httplib::ws::CloseStatus::PolicyViolation); return; }
             const Reservation reservation(busy);
-            if (!reservation) { socket.send(std::string("{\"type\":\"error\",\"message\":\"Darius is busy\"}")); return; }
+            if (!reservation) { socket.send(std::string("{\"type\":\"error\",\"message\":\"darius is busy\"}")); return; }
             try {
                 run_live(socket, paths);
             } catch (const std::exception &exception) {
                 std::cerr << exception.what() << '\n';
-                socket.send(std::string("{\"type\":\"error\",\"message\":\"Darius could not continue streaming\"}"));
+                socket.send(std::string("{\"type\":\"error\",\"message\":\"darius could not continue streaming\"}"));
             }
         });
         if (!server.listen("127.0.0.1", port)) throw std::runtime_error("could not listen on loopback");

@@ -1,4 +1,4 @@
-"""Build the flat Apple Silicon Darius package: one archive with Metal and the CPU backend.
+"""Build the flat Apple Silicon darius package: one archive with Metal and the CPU backend.
 
 LiteRT publishes macOS wheels for arm64 only, so unlike sa3.cpp there is no
 Intel slice. Shared GGML dylibs and the precompiled Metal libraries sit beside

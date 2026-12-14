@@ -21,7 +21,7 @@ Greedy agreement uses a separate 55-frame forced-feedback fixture. Playback dead
 
 On CUDA, p95 accompaniment readiness was 159.25 ms from the start of its source frame in FP16 and 150.12 ms in Q8_0. Vulkan's first tick included roughly 2.37 seconds of initialization, and the subsequent processing rate accumulated additional lag. Vulkan matched all 800 reference encoder codes on the codec parity fixture.
 
-The native Darius server on the Spark ran a separate 300-block Q4_K_M test over the Jam SSH tunnel. The p95 server queue was 0.35 ms, the p95 previous-block inference was 23.94 ms, and the p95 time outside the server was 46.42 ms. All replies arrived before scheduled playback with at least 107.68 ms of headroom. This probe used synthetic input and measured the transport and engine from the laptop.
+The native darius server on the Spark ran a separate 300-block Q4_K_M test over the Jam SSH tunnel. The p95 server queue was 0.35 ms, the p95 previous-block inference was 23.94 ms, and the p95 time outside the server was 46.42 ms. All replies arrived before scheduled playback with at least 107.68 ms of headroom. This probe used synthetic input and measured the transport and engine from the laptop.
 
 ## RTX 5070 Laptop GPU
 

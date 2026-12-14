@@ -1,4 +1,4 @@
-name: Darius Linux packages
+name: darius Linux packages
 
 on:
   workflow_dispatch:

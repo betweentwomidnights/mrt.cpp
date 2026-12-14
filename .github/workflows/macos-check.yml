@@ -1,4 +1,4 @@
-name: Darius macOS build
+name: darius macOS build
 
 # Builds and tests the Apple Silicon package. When the Developer ID and notary
 # secrets are available (not on pull requests from forks), it is also signed and

@@ -1,4 +1,4 @@
-# Offline accompaniment for Darius
+# Offline accompaniment for darius
 
 Start with a single MRT3 stream conditioned on the guitar and a target role. Use `bass+drums+other` for one full-band accompaniment and blend prompts such as `liquid drum and bass` and `muted trumpet`. The existing Jam app can continue to use the same server for live accompaniment.
 
@@ -17,7 +17,7 @@ Priming is optional. For DAW audio that starts on a downbeat, pass its BPM, the 
 }
 ```
 
-Send the percent-encoded JSON in `X-MRT-Settings` and the WAV as the body of `POST /render`. Use stereo 48 kHz PCM16 for the Spark development bridge. The native Darius server also accepts other supported sample rates and mono. Omit `priming` or set `bars` to `0` for a baseline. The CLI exposes `--prime-bpm`, `--prime-bars`, and `--beats-per-bar` on `mrt-generate --wav`. No tempo is assumed for standalone files.
+Send the percent-encoded JSON in `X-MRT-Settings` and the WAV as the body of `POST /render`. Use stereo 48 kHz PCM16 for the Spark development bridge. The native darius server also accepts other supported sample rates and mono. Omit `priming` or set `bars` to `0` for a baseline. The CLI exposes `--prime-bpm`, `--prime-bars`, and `--beats-per-bar` on `mrt-generate --wav`. No tempo is assumed for standalone files.
 
 ## Sound controls
 
@@ -43,5 +43,5 @@ The RTX 5070 Laptop GPU completed the same two-bar test with native MusicCoCa te
 ## Integration order
 
 1. Verify the zero, two, and four bar renders from the 84 BPM guitar take. Measure native CUDA memory and wall time on the 8 GB laptop for Q8_0 and Q4_K_M before selecting a model profile or priming default.
-2. Exercise the [native Darius runtime](C_ABI_V1.md) through the CLI, the offline C ABI, and the Jam protocol. Use the Jam transport boundary for a future local streaming ABI client.
-3. Validate core and backend release archives, `--props`, `/health`, checksums, and clean-machine startup against the gary4local native runtime contract. Wire the packaged Darius service into the installer and exercise both clients before retiring the development browser page.
+2. Exercise the [native darius runtime](C_ABI_V1.md) through the CLI, the offline C ABI, and the Jam protocol. Use the Jam transport boundary for a future local streaming ABI client.
+3. Validate core and backend release archives, `--props`, `/health`, checksums, and clean-machine startup against the gary4local native runtime contract. Wire the packaged darius service into the installer and exercise both clients before retiring the development browser page.
