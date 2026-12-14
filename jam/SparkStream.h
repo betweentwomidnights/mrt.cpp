@@ -42,11 +42,25 @@ struct LivePrompt {
 };
 using LivePrompts = std::array<LivePrompt, maxStyles>;
 
+// Sampling and guidance, which can change while the stream plays.
+struct SoundControls {
+  float temperature = 1.f;
+  int topK = 30;
+  float styleGuidance = 1.4f;
+  float audioGuidance = .6f;
+  float roleGuidance = 3.6f;
+  bool operator==(const SoundControls& other) const {
+    return temperature == other.temperature && topK == other.topK && styleGuidance == other.styleGuidance &&
+           audioGuidance == other.audioGuidance && roleGuidance == other.roleGuidance;
+  }
+};
+
 struct StartOptions {
   int model = 0;
   uint16_t port = defaultLoopbackPort;
   int role = 1;
   bool liveStyles = false;
+  SoundControls controls;
   std::filesystem::path traceCsv;
   std::filesystem::path localRuntime;
 };
@@ -62,6 +76,7 @@ public:
   bool start(StartOptions options);
   void stop();
   void setStyles(const LivePrompts& prompts);
+  void setControls(const SoundControls& controls);
   bool popPlayback(Block& block) { return playback_.pop(block); }
   bool pushCapture(Block& block);
   Phase phase() const { return phase_.load(); }
@@ -75,6 +90,7 @@ private:
   uint32_t beginSession(uint32_t lead);
   LivePrompts styles(uint64_t& revision);
   std::string styleJson(uint64_t& revision);
+  SoundControls controls(uint64_t& revision);
   BlockQueue capture_, playback_;
   std::atomic<Phase> phase_{Phase::stopped};
   std::atomic<uint64_t> latestCapture_{0};
@@ -88,5 +104,8 @@ private:
   std::mutex stylesMutex_;
   LivePrompts styles_;
   std::atomic<uint64_t> styleRevision_{0};
+  std::mutex controlsMutex_;
+  SoundControls controls_;
+  std::atomic<uint64_t> controlsRevision_{0};
 };
 }

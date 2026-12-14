@@ -197,6 +197,11 @@ struct LocalStream::Impl {
     mrt_stream_config_v1 initial{sizeof(initial)};
     api->config_init(&initial);
     initial.role = options.role;
+    initial.temperature = options.controls.temperature;
+    initial.top_k = static_cast<uint32_t>(options.controls.topK);
+    initial.style_guidance = options.controls.styleGuidance;
+    initial.audio_guidance = options.controls.audioGuidance;
+    initial.role_guidance = options.controls.roleGuidance;
     const auto tokens = styles->encode(prompts);
     std::copy(tokens.begin(), tokens.end(), initial.style_tokens);
     mrt_stream* createdStream = nullptr;
@@ -219,6 +224,18 @@ std::optional<std::string> LocalStream::applyStyles() {
   mrt_error_v1 error{sizeof(error)};
   check(impl_->api->set_style(impl_->stream.get(), next->tokens.data(), next->tokens.size(), &error), error);
   return std::string{};
+}
+
+void LocalStream::setControls(const SoundControls& controls) {
+  mrt_stream_controls_v1 next{sizeof(next)};
+  impl_->api->controls_init(&next);
+  next.temperature = controls.temperature;
+  next.top_k = static_cast<uint32_t>(controls.topK);
+  next.style_guidance = controls.styleGuidance;
+  next.audio_guidance = controls.audioGuidance;
+  next.role_guidance = controls.roleGuidance;
+  mrt_error_v1 error{sizeof(error)};
+  check(impl_->api->set_controls(impl_->stream.get(), &next, &error), error);
 }
 
 StereoPacket LocalStream::reply() {

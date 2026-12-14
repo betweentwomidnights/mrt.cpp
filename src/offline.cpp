@@ -10,6 +10,7 @@
 #include <numeric>
 #include <ostream>
 #include <stdexcept>
+#include <string>
 
 namespace mrt {
 namespace {
@@ -36,7 +37,32 @@ int sample(const Logits & logits, float temperature, int top_k, std::mt19937 & r
     return order[draw(rng)];
 }
 
+int guidance_bin(float value, float origin, float step, int max, const char * name) {
+    const auto bin = std::isfinite(value) ? std::lround((value - origin) / step) : -1L;
+    if (bin < 0 || bin > max) {
+        throw std::invalid_argument(std::string(name) + " guidance is outside the range MRT3 was trained on");
+    }
+    return static_cast<int>(bin);
+}
+
 }  // namespace
+
+Guidance guidance_bins(float style, float audio, float role) {
+    return {guidance_bin(style, -1, 0.2f, max_style_guidance_bin, "style"),
+            guidance_bin(audio, 0, 0.1f, max_audio_guidance_bin, "audio"),
+            guidance_bin(role, -1, 0.2f, max_role_guidance_bin, "role")};
+}
+
+Conditioning accompaniment_condition(int role, const std::array<int32_t, style_levels> & style, Guidance guidance) {
+    Conditioning condition{};
+    std::copy(style.begin(), style.end(), condition.begin());
+    constexpr auto control = style_levels + audio_levels;
+    condition[control] = role;
+    condition[control + 1] = guidance.style;
+    condition[control + 2] = guidance.audio;
+    condition[control + 3] = guidance.role;
+    return condition;
+}
 
 Tokens generate_frame(Model & model, const Conditioning & condition,
                            const Sampling & args, std::mt19937 & rng,

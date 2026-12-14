@@ -25,6 +25,15 @@ int main(void) {
     CHECK(future_stream.config.role == MRT_ROLE_ALL && future_stream.config.seed == 0);
     CHECK(future_stream.config.top_k == 30 && future_stream.config.temperature == 1);
     for (unsigned i = 0; i < MRT_STYLE_LEVELS_V1; ++i) CHECK(future_stream.config.style_tokens[i] == -1);
+    CHECK(future_stream.config.style_guidance == 1.4f && future_stream.config.audio_guidance == 0.6f &&
+          future_stream.config.role_guidance == 3.6f);
+    CHECK(stream_api->controls_init && stream_api->set_controls);
+    struct { mrt_stream_controls_v1 controls; unsigned padding; } future_controls = {0};
+    future_controls.controls.size = sizeof(future_controls);
+    future_controls.padding = 0x12345678;
+    stream_api->controls_init(&future_controls.controls);
+    CHECK(future_controls.padding == 0x12345678 && future_controls.controls.top_k == 30 &&
+          future_controls.controls.temperature == 1 && future_controls.controls.role_guidance == 3.6f);
 
     struct { mrt_render_request_v1 request; unsigned padding; } future = {0};
     future.request.size = sizeof(future);
@@ -32,6 +41,20 @@ int main(void) {
     api->render_request_init(&future.request);
     CHECK(future.request.size == sizeof(future) && future.padding == 0x12345678);
     CHECK(future.request.prime_bars == 0 && future.request.beats_per_bar == 4 && future.request.role == MRT_ROLE_ALL);
+    CHECK(future.request.style_guidance == 1.4f && future.request.audio_guidance == 0.6f &&
+          future.request.role_guidance == 3.6f);
+
+    /* A caller built before the guidance fields: init leaves the bytes past its size alone. */
+    mrt_render_request_v1 earlier;
+    memset(&earlier, 0x5a, sizeof(earlier));
+    earlier.size = (uint32_t) MRT_RENDER_REQUEST_V1_MIN_SIZE;
+    api->render_request_init(&earlier);
+    CHECK(earlier.top_k == 30 && earlier.size == MRT_RENDER_REQUEST_V1_MIN_SIZE);
+    {
+        unsigned char tail[sizeof(earlier) - MRT_RENDER_REQUEST_V1_MIN_SIZE];
+        memset(tail, 0x5a, sizeof(tail));
+        CHECK(!memcmp((unsigned char *)&earlier + MRT_RENDER_REQUEST_V1_MIN_SIZE, tail, sizeof(tail)));
+    }
 
     mrt_context_config_v1 config = { (uint32_t) MRT_CONTEXT_CONFIG_V1_MIN_SIZE };
     mrt_render_result_v1 result = { (uint32_t) MRT_RENDER_RESULT_V1_MIN_SIZE };
@@ -58,8 +81,17 @@ int main(void) {
     CHECK(stream_api->encode_style(context, NULL, 0, 0, 0, tokens, MRT_STYLE_LEVELS_V1, &error) == MRT_OK);
     for (unsigned i = 0; i < MRT_STYLE_LEVELS_V1; ++i) CHECK(tokens[i] == -1);
     stream_api->destroy(NULL);
+    CHECK(stream_api->set_controls(NULL, &future_controls.controls, &error) == MRT_INVALID_ARGUMENT);
+    future_stream.config.style_tokens[0] = -1;
+    future_stream.config.style_guidance = 5;
+    CHECK(stream_api->create(context, &future_stream.config, &stream, &error) == MRT_INVALID_ARGUMENT && !stream);
+    CHECK(strstr(error.message, "style guidance"));
 
     mrt_render_request_v1 *request = &future.request;
+    request->audio_guidance = 2.5f;
+    CHECK(api->render(context, request, &result, &error) == MRT_INVALID_ARGUMENT);
+    CHECK(strstr(error.message, "audio guidance") && !result.audio);
+    request->audio_guidance = 0.6f;
     request->prime_bars = 2;
     CHECK(api->render(context, request, &result, &error) == MRT_INVALID_ARGUMENT);
     CHECK(strstr(error.message, "priming") && !result.audio);
