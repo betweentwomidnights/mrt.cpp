@@ -13,7 +13,7 @@ this is mostly designed for downstream usage in [gary4local](https://github.com/
 | [gary4local](https://github.com/betweentwomidnights/gary-localhost-installer) + [gary4juce](https://github.com/betweentwomidnights/gary4juce) | the darius server, for offline accompaniment in the daw, on your own GPU or the remote backend | [installer and setup](https://github.com/betweentwomidnights/gary-localhost-installer) |
 | [MRTIPlug2Demo](docs/JAM.md) | live accompaniment for a guitar or any other input, as a standalone ASIO app or a VST3, through gary4local's darius server | [build from source](docs/JAM.md) (a packaged release is coming) |
 
-<!-- screenshot: docs/img/mrtiplug2demo.png -->
+![MRTIPlug2Demo connected to gary4local's darius server, playing drums with two style prompts](docs/img/mrtiplug2demo.png)
 
 ## runtime packages
 
