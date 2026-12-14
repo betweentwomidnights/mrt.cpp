@@ -1,6 +1,14 @@
 #include "LocalStream.h"
+#include "Platform.h"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -8,6 +16,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace mrtjam {
 namespace {
@@ -17,44 +26,84 @@ static_assert(framesPerPacket == MRT_STREAM_BLOCK_FRAMES_V1);
 static_assert(samplesPerPacket == MRT_STREAM_CHANNELS_V1 * MRT_STREAM_BLOCK_FRAMES_V1);
 static_assert(MRT_STREAM_LEAD_V1 < slots);
 
-std::filesystem::path environmentPath(const wchar_t* name, const std::filesystem::path& fallback = {}) {
-  const DWORD capacity = GetEnvironmentVariableW(name, nullptr, 0);
-  if (!capacity) return fallback;
-  std::wstring value(capacity, L'\0');
-  const auto size = GetEnvironmentVariableW(name, value.data(), capacity);
-  if (!size || size >= capacity) return fallback;
-  value.resize(size);
-  return value;
+#if defined(_WIN32)
+constexpr const char* runtimeFile = "mrt-runtime.dll";
+#elif defined(__APPLE__)
+constexpr const char* runtimeFile = "libmrt-runtime.dylib";
+#else
+constexpr const char* runtimeFile = "libmrt-runtime.so";
+#endif
+
+std::filesystem::path environmentPath(const char* name, const std::filesystem::path& fallback) {
+  auto value = mrtjam::environmentPath(name);
+  return value.empty() ? fallback : value;
 }
 
 class Library {
 public:
   Library() = default;
-  ~Library() { if (handle_) FreeLibrary(handle_); }
+  ~Library() {
+#if defined(_WIN32)
+    if (handle_) FreeLibrary(handle_);
+#else
+    if (handle_) dlclose(handle_);
+#endif
+  }
   Library(const Library&) = delete;
   Library& operator=(const Library&) = delete;
 
-  void load(const std::filesystem::path& path) {
+  // Load with the library's own folder on the dependency search path.
+  bool open(const std::filesystem::path& path, std::string& error) {
+#if defined(_WIN32)
     handle_ = LoadLibraryExW(path.c_str(), nullptr,
-                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!handle_) error = "Could not load " + utf8(path.filename()) + " (" + std::to_string(GetLastError()) + ")";
+#else
+    handle_ = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle_) {
-      const auto code = GetLastError();
-      throw std::runtime_error("Could not load " + path.filename().u8string() + " (" + std::to_string(code) + ")");
+      const char* detail = dlerror();
+      error = "Could not load " + utf8(path.filename()) + (detail ? std::string(": ") + detail : std::string());
     }
+#endif
+    return handle_ != nullptr;
+  }
+
+  void load(const std::filesystem::path& path) {
+    std::string error;
+    if (!open(path, error)) throw std::runtime_error(error);
   }
 
   template <typename T>
   const T* api(const char* symbol, uint32_t version) {
     using Getter = const T* (MRT_CALL *)(uint32_t);
+#if defined(_WIN32)
     const auto get = reinterpret_cast<Getter>(GetProcAddress(handle_, symbol));
+#else
+    const auto get = reinterpret_cast<Getter>(dlsym(handle_, symbol));
+#endif
     const T* result = get ? get(version) : nullptr;
     if (!result || result->abi_version != version || result->size < sizeof(T))
       throw std::runtime_error("Local MRT runtime needs " + std::string(symbol) + " V" + std::to_string(version));
     return result;
   }
 private:
+#if defined(_WIN32)
   HMODULE handle_ = nullptr;
+#else
+  void* handle_ = nullptr;
+#endif
 };
+
+// The devices auto tries, fastest first. The embedded app's device menu
+// names one of them or cpu.
+std::vector<std::string> candidateBackends(const std::string& requested) {
+  if (!requested.empty() && requested != "auto") return {requested};
+#if defined(__APPLE__)
+  return {"metal"};
+#else
+  return {"cuda", "vulkan"};
+#endif
+}
 
 using StyleTokens = std::array<int32_t, MRT_STYLE_LEVELS_V1>;
 
@@ -147,51 +196,76 @@ private:
 
 }
 
-std::filesystem::path localRuntimeDirectory() { return environmentPath(L"MRT_JAM_LOCAL_RUNTIME"); }
+std::filesystem::path localRuntimeDirectory() { return mrtjam::environmentPath("MRT_JAM_LOCAL_RUNTIME"); }
 
 struct LocalStream::Impl {
   Library runtime;
-  Library acceleration;
+  std::vector<std::unique_ptr<Library>> acceleration;
   const mrt_stream_api_v1* api = nullptr;
   std::unique_ptr<mrt_context, decltype(mrt_api_v1::context_destroy)> context{nullptr, nullptr};
   std::unique_ptr<mrt_stream, decltype(mrt_stream_api_v1::destroy)> stream{nullptr, nullptr};
   std::unique_ptr<StyleWorker> styles;
   std::array<float, samplesPerPacket> pcm{};
+  std::string device;
 
   Impl(const StartOptions& options, const LivePrompts& prompts) {
     if (options.model != 0) throw std::invalid_argument("Local Jam uses the MRT3 base checkpoint");
     const auto directory = std::filesystem::absolute(options.localRuntime);
-    const auto backend = environmentPath(L"MRT_BACKEND", "cuda").u8string();
-    const auto models = std::filesystem::absolute(environmentPath(L"MRT_MODELS_DIR", directory / "models"));
+    const auto requested = options.backend.empty() ? environmentText("MRT_BACKEND") : options.backend;
+    const auto models = std::filesystem::absolute(environmentPath("MRT_MODELS_DIR", directory / "models"));
     const auto q4 = models / "magenta-realtime-3-base-Q4_K_M.gguf";
     const auto fallback = std::filesystem::is_regular_file(q4) ? q4 : models / "magenta-realtime-3-base-Q8_0.gguf";
-    const auto model = std::filesystem::absolute(environmentPath(L"MRT_MODEL", fallback));
-    const auto codec = std::filesystem::absolute(environmentPath(L"MRT_CODEC", models / "spectrostream-mrt3-F32.gguf"));
-    const auto musiccoca = std::filesystem::absolute(environmentPath(L"MRT_MUSICCOCA", models / "resources/musiccoca"));
+    const auto model = std::filesystem::absolute(
+        !options.modelFile.empty() ? options.modelFile : environmentPath("MRT_MODEL", fallback));
+    const auto codec = std::filesystem::absolute(
+        !options.codecFile.empty() ? options.codecFile : environmentPath("MRT_CODEC", models / "spectrostream-mrt3-F32.gguf"));
+    const auto musiccoca = std::filesystem::absolute(
+        !options.musiccocaDirectory.empty() ? options.musiccocaDirectory
+                                            : environmentPath("MRT_MUSICCOCA", models / "resources/musiccoca"));
     if (!std::filesystem::is_regular_file(model) || !std::filesystem::is_regular_file(codec))
-      throw std::runtime_error("Point MRT_MODELS_DIR at the local MRT3 model and codec GGUFs");
+      throw std::runtime_error(options.modelFile.empty() ? "Point MRT_MODELS_DIR at the local MRT3 model and codec GGUFs"
+                                                         : "Download the models before starting");
 
-    runtime.load(directory / "mrt-runtime.dll");
+    runtime.load(directory / runtimeFile);
     const auto* offline = runtime.api<mrt_api_v1>("mrt_get_api", MRT_ABI_VERSION_1);
     api = runtime.api<mrt_stream_api_v1>("mrt_get_stream_api", MRT_STREAM_ABI_VERSION_1);
-    // Load the selected plugin with its own directory on the dependency search path.
-    // GGML then discovers the already loaded module beside mrt-runtime.dll.
-    std::filesystem::path plugin;
-    if (backend == "cuda" || backend.rfind("CUDA", 0) == 0) plugin = directory / "ggml-cuda.dll";
-    if (backend == "vulkan" || backend.rfind("Vulkan", 0) == 0) plugin = directory / "ggml-vulkan.dll";
-    if (!plugin.empty() && std::filesystem::is_regular_file(plugin)) acceleration.load(plugin);
+#if defined(_WIN32)
+    // Load each GPU backend with its own folder on the dependency search path.
+    // GGML then discovers the already loaded module beside mrt-runtime.dll. A
+    // backend whose driver is missing fails to load, which only rules it out.
+    for (const char* name : {"ggml-cuda.dll", "ggml-vulkan.dll"}) {
+      const auto plugin = directory / name;
+      if (!std::filesystem::is_regular_file(plugin)) continue;
+      auto library = std::make_unique<Library>();
+      std::string ignored;
+      if (library->open(plugin, ignored)) acceleration.push_back(std::move(library));
+    }
+#endif
 
-    const auto modelPath = model.u8string(), codecPath = codec.u8string(), stylePath = musiccoca.u8string();
-    mrt_context_config_v1 config{sizeof(config)};
-    offline->context_config_init(&config);
-    config.model_path = modelPath.c_str();
-    config.codec_path = codecPath.c_str();
-    config.musiccoca_directory = stylePath.c_str();
-    config.backend = backend.c_str();
-    mrt_error_v1 error{sizeof(error)};
-    mrt_context* createdContext = nullptr;
-    check(offline->context_create(&config, &createdContext, &error), error);
-    context = {createdContext, offline->context_destroy};
+    const auto modelPath = utf8(model), codecPath = utf8(codec), stylePath = utf8(musiccoca);
+    std::string failures;
+#if defined(__APPLE__)
+    const char* platformDefault = "metal";
+#else
+    const char* platformDefault = "cuda";
+#endif
+    for (const auto& backend : candidateBackends(requested.empty() ? platformDefault : requested)) {
+      mrt_context_config_v1 config{sizeof(config)};
+      offline->context_config_init(&config);
+      config.model_path = modelPath.c_str();
+      config.codec_path = codecPath.c_str();
+      config.musiccoca_directory = stylePath.c_str();
+      config.backend = backend.c_str();
+      mrt_error_v1 error{sizeof(error)};
+      mrt_context* createdContext = nullptr;
+      if (offline->context_create(&config, &createdContext, &error) == MRT_OK) {
+        context = {createdContext, offline->context_destroy};
+        device = backend;
+        break;
+      }
+      failures += (failures.empty() ? "" : "; ") + backend + ": " + error.message;
+    }
+    if (!context) throw std::runtime_error(failures);
     styles = std::make_unique<StyleWorker>(*api, *context);
 
     mrt_stream_config_v1 initial{sizeof(initial)};
@@ -204,6 +278,7 @@ struct LocalStream::Impl {
     initial.role_guidance = options.controls.roleGuidance;
     const auto tokens = styles->encode(prompts);
     std::copy(tokens.begin(), tokens.end(), initial.style_tokens);
+    mrt_error_v1 error{sizeof(error)};
     mrt_stream* createdStream = nullptr;
     check(api->create(context.get(), &initial, &createdStream, &error), error);
     stream = {createdStream, api->destroy};
@@ -214,6 +289,8 @@ struct LocalStream::Impl {
 LocalStream::LocalStream(const StartOptions& options, const LivePrompts& prompts)
     : impl_(std::make_unique<Impl>(options, prompts)) {}
 LocalStream::~LocalStream() = default;
+
+std::string LocalStream::device() const { return impl_->device; }
 
 void LocalStream::setStyles(LivePrompts prompts) { impl_->styles->submit(std::move(prompts)); }
 

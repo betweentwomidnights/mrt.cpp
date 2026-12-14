@@ -31,6 +31,8 @@ jobs:
   # audiocraft.cpp release the same way.
   ggml-cuda:
     name: windows-x64 ggml-cuda
+    # MRTIPlug2 app releases (mrtiplug2-v*) build in mrtiplug2.yml.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     # Pinned for the CUDA toolkit's Visual Studio 2022 integration. The package
     # job must use the same image so both see the same compiler.
     runs-on: windows-2022

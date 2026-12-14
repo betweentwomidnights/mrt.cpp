@@ -2,11 +2,21 @@
 #include "IPlug_include_in_plug_hdr.h"
 #include "SparkStream.h"
 #include "TakeRecorder.h"
+#if defined(MRT_JAM_EMBEDDED)
+#include "ModelStore.h"
+#endif
 
+// One source builds two products. MRTIPlug2Demo connects to a darius server,
+// such as gary4local's. MRTIPlug2Embedded runs MRT3 in its own process and
+// downloads the models itself.
 enum Params {
   kModel, kGuitarInput, kDelay, kDry, kWet, kRole, kStyleWeight,
   kInputGain = kStyleWeight + mrtjam::maxStyles, kSource,
-  kStyleGuidance, kAudioGuidance, kRoleGuidance, kTemperature, kTopK, kParams
+  kStyleGuidance, kAudioGuidance, kRoleGuidance, kTemperature, kTopK,
+#if defined(MRT_JAM_EMBEDDED)
+  kQuant, kDevice,
+#endif
+  kParams
 };
 
 class MRTIPlug2Demo final : public iplug::Plugin {
@@ -26,7 +36,17 @@ private:
   void publishStyles();
   void rollStyle(int row);
   mrtjam::SoundControls soundControls() const;
-  const std::filesystem::path localRuntime_ = mrtjam::localRuntimeDirectory();
+  const std::filesystem::path localRuntime_ = runtimeDirectory();
+  static std::filesystem::path runtimeDirectory();
+#if defined(MRT_JAM_EMBEDDED)
+  mrtjam::Quant quant() const;
+  void refreshModels();
+  std::filesystem::path models_;
+  mrtjam::ModelDownloader downloader_;
+  int64_t missing_ = 0;
+  int checkedQuant_ = -1;
+  std::string modelMessage_;
+#endif
   const uint16_t loopbackPort_ = mrtjam::configuredLoopbackPort();
   const std::string endpoint_ = "127.0.0.1:" + std::to_string(loopbackPort_);
   mrtjam::SparkStream stream_;

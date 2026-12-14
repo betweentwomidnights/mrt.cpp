@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>MRTIPlug2Embedded</string>
+	<key>CFBundleGetInfoString</key>
+	<string>MRTIPlug2Embedded v0.6.0 Copyright 2026 the collabage patch</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.thecollabagepatch.app.MRTIPlug2Embedded</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>MRTIPlug2Embedded</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.6.0</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>CFBundleVersion</key>
+	<string>0.6.0</string>
+	<key>CSResourcesFileMapped</key>
+	<true/>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>CFBundleIconFile</key>
+	<string>MRTIPlug2Embedded.icns</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.music</string>
+	<key>NSMainNibFile</key>
+	<string>MRTIPlug2Embedded-macOS-MainMenu</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>MRT3 listens to your instrument to play along with it.</string>
+	<key>NSPrincipalClass</key>
+	<string>SWELLApplication</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

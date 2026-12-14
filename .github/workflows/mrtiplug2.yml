@@ -1,0 +1,244 @@
+name: MRTIPlug2 apps
+
+# Builds MRTIPlug2Demo (connects to a darius server, such as gary4local's) and
+# MRTIPlug2Embedded (runs MRT3 in its own process, downloads its models) for
+# Windows and Apple Silicon. MRTIPlug2Embedded ships the darius runtime pinned
+# in ci/package-jam.py. On macOS both are signed and notarized when the
+# Developer ID and notary secrets are available, as darius's macOS build is.
+#
+# The apps release on their own tags, mrtiplug2-v<version>, so a darius
+# release (v<version>) and an app release never build each other. A published
+# mrtiplug2 release builds its tag, must be signed, and gets the Windows and
+# macOS archives attached. If no hosted macOS runner has started that build
+# after 15 minutes, the fallback job hands it to the maintainer's Mac; a
+# dispatch with macos_runner=self-hosted and release_tag set does the same by
+# hand.
+on:
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: where the macOS apps build; self-hosted is the maintainer's Mac, for when no hosted macOS runner is free
+        required: false
+        type: choice
+        options: [hosted, self-hosted]
+        default: hosted
+      release_tag:
+        description: a published release to build and attach the apps to, such as mrtiplug2-v0.6.0; empty for a check
+        required: false
+        type: string
+        default: ''
+  pull_request:
+    paths:
+      - 'jam/**'
+      - 'include/mrt/**'
+      - 'ci/package-jam.py'
+      - 'ci/jam-vst3-sdk.sh'
+      - '.github/workflows/mrtiplug2.yml'
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+
+jobs:
+  windows:
+    name: windows-x64 apps
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'mrtiplug2-v')
+    # Not windows-latest: the build is checked on Visual Studio 2022.
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG || github.ref }}
+      - name: Fetch iPlug2 and the VST3 SDK
+        shell: bash
+        run: |
+          git submodule update --init --depth 1 jam/vendor/iPlug2
+          ci/jam-vst3-sdk.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build both apps
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Short and outside the checkout: release packages need a clean tree.
+          $build = Join-Path $env:RUNNER_TEMP 'jam'
+          cmake -S jam -B $build -G 'Visual Studio 17 2022' -A x64
+          cmake --build $build --config Release --parallel 4
+          "JAM_BUILD=$build" >> $env:GITHUB_ENV
+      - name: Package and check the bundled runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $arguments = @('--build-dir', $env:JAM_BUILD, '--output-dir', 'dist-jam')
+          if ($env:RELEASE_TAG) { $arguments += @('--tag', $env:RELEASE_TAG) }
+          python ci/package-jam.py @arguments
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mrtiplug2-windows-x64
+          path: |
+            dist-jam/*.zip
+            dist-jam/SHA256SUMS-mrtiplug2-windows
+          if-no-files-found: error
+
+  # GitHub has no "this runner, or else that one". While a release's hosted
+  # macOS build waits for a runner, this job watches it, and after 15 minutes
+  # dispatches this workflow on the maintainer's Mac with the same tag and
+  # cancels this run, as darius's macOS workflow does. The dispatched run
+  # rebuilds Windows too and attaches everything.
+  fallback:
+    if: >-
+      (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'mrtiplug2-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.macos_runner != 'self-hosted')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: write
+    steps:
+      - name: Hand the build to the maintainer's Mac if no hosted runner takes it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAIT_MINUTES: 15
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            status="$(gh api "$jobs" --jq '.jobs[] | select(.name == "macos-arm64 apps") | .status' || true)"
+            case "$status" in
+              queued|waiting|pending|requested|'') sleep 30 ;;
+              *) echo "a hosted runner took the build ($status)"; exit 0 ;;
+            esac
+          done
+          echo "no hosted macOS runner after $WAIT_MINUTES minutes: building $RELEASE_TAG on the maintainer's Mac"
+          gh workflow run mrtiplug2.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_TAG" \
+            -f macos_runner=self-hosted -f release_tag="$RELEASE_TAG"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  macos:
+    name: macos-arm64 apps
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'mrtiplug2-v')
+    # Only a dispatch can choose the maintainer's Mac: anything a pull request
+    # starts has no inputs and runs hosted.
+    runs-on: ${{ inputs.macos_runner == 'self-hosted' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'macos-15' }}
+    timeout-minutes: 90
+    env:
+      SELF_HOSTED: ${{ inputs.macos_runner == 'self-hosted' }}
+      # Whether the Developer ID and notary secrets exist, without exposing them to every step.
+      HAVE_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.APPLE_NOTARY_KEY_P8 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG || github.ref }}
+      - name: Fetch iPlug2 and the VST3 SDK
+        run: |
+          git submodule update --init --depth 1 jam/vendor/iPlug2
+          ci/jam-vst3-sdk.sh
+      - name: Install build tools
+        run: command -v ninja || brew install ninja
+
+      # The Developer ID identity goes into a throwaway keychain that only codesign may
+      # use, and the keychain and key files are deleted when the job ends.
+      - name: Import the Developer ID certificate
+        if: env.HAVE_SIGNING == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          keychain="$RUNNER_TEMP/mrtiplug2-signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          # The search list as it was, for the cleanup step to restore: on a
+          # self-hosted Mac it is the maintainer's own.
+          security list-keychains -d user | tr -d '"' | sed 's/^ *//' > "$RUNNER_TEMP/keychains-before"
+          security list-keychains -d user -s "$keychain" $(cat "$RUNNER_TEMP/keychains-before")
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+          identity="$(security find-identity -v -p codesigning "$keychain" | grep "Developer ID Application" | grep "($APPLE_TEAM_ID)" | head -1 | awk '{print $2}')"
+          [ -n "$identity" ] || { echo "no Developer ID Application identity for team $APPLE_TEAM_ID in the certificate"; exit 1; }
+          printf '%s' "$APPLE_NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          {
+            echo "MRT_SIGN_IDENTITY=$identity"
+            echo "MRT_NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+            echo "MRT_NOTARY_KEY_ID=$APPLE_NOTARY_KEY_ID"
+            echo "MRT_NOTARY_ISSUER=$APPLE_NOTARY_ISSUER_ID"
+            echo "SIGNING_KEYCHAIN=$keychain"
+          } >> "$GITHUB_ENV"
+
+      - name: Build both apps
+        run: |
+          build="$RUNNER_TEMP/jam"
+          cmake -S jam -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$build" --parallel 4
+          echo "JAM_BUILD=$build" >> "$GITHUB_ENV"
+
+      - name: Package, sign, notarize and check the bundled runtime
+        run: |
+          rm -rf dist-jam
+          args=(--build-dir "$JAM_BUILD" --output-dir dist-jam)
+          [ "$HAVE_SIGNING" = true ] && args+=(--require-signing)
+          if [ -n "$RELEASE_TAG" ]; then
+            [ "$HAVE_SIGNING" = true ] || { echo "release apps must be signed and notarized"; exit 1; }
+            args+=(--tag "$RELEASE_TAG")
+          fi
+          python3 ci/package-jam.py "${args[@]}"
+          (cd dist-jam && shasum -a 256 -c SHA256SUMS-mrtiplug2-macos)
+          echo "PACKAGE_KIND=$([ "$HAVE_SIGNING" = true ] && echo signed || echo unsigned)" >> "$GITHUB_ENV"
+
+      - name: Remove the signing keychain
+        if: always() && env.SIGNING_KEYCHAIN != ''
+        run: |
+          if [ -s "$RUNNER_TEMP/keychains-before" ]; then
+            security list-keychains -d user -s $(cat "$RUNNER_TEMP/keychains-before") || true
+          fi
+          security delete-keychain "$SIGNING_KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/keychains-before" "$RUNNER_TEMP/notary.p8"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mrtiplug2-macos-arm64-${{ env.PACKAGE_KIND }}
+          path: |
+            dist-jam/*.zip
+            dist-jam/SHA256SUMS-mrtiplug2-macos
+          if-no-files-found: error
+
+  attach-release:
+    if: >-
+      (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'mrtiplug2-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    needs: [windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mrtiplug2-windows-x64
+          path: dist-jam
+      - uses: actions/download-artifact@v4
+        with:
+          name: mrtiplug2-macos-arm64-signed
+          path: dist-jam
+      - name: Attach the checked archives to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist-jam
+          sha256sum -c SHA256SUMS-mrtiplug2-windows SHA256SUMS-mrtiplug2-macos
+          gh release upload "$RELEASE_TAG" *.zip SHA256SUMS-mrtiplug2-windows SHA256SUMS-mrtiplug2-macos \
+            --repo "$GITHUB_REPOSITORY" --clobber

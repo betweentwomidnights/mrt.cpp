@@ -13,6 +13,7 @@ class LocalStream {
 public:
   LocalStream(const StartOptions& options, const LivePrompts& prompts);
   ~LocalStream();
+  std::string device() const;
   void setStyles(LivePrompts prompts);
   void setControls(const SoundControls& controls);
   std::optional<std::string> applyStyles();

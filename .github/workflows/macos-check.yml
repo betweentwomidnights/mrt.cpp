@@ -36,7 +36,7 @@ jobs:
   # later can't build and attach a second copy. If the Mac is offline, the
   # dispatched run waits for it.
   fallback:
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.macos_runner != 'self-hosted')
+    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.macos_runner != 'self-hosted')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -64,6 +64,8 @@ jobs:
 
   package:
     name: macos-arm64 Metal
+    # MRTIPlug2 app releases (mrtiplug2-v*) build in mrtiplug2.yml.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     # Hosted macOS arm64 runners are often unavailable. A dispatch with
     # macos_runner=self-hosted builds on the maintainer's M4 instead, as sa3.cpp's
     # release does. Only a dispatch can choose it: anything a pull request starts

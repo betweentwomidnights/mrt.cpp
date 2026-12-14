@@ -7,3 +7,4 @@
 - Linux core packages include ICU. Its notices are in `LICENSE-ICU.txt`.
 - The Windows standalone package includes the NVIDIA CUDA runtime under the accompanying NVIDIA CUDA EULA. Split packages use the shared gary4local CUDA runtime.
 - Magenta RealTime model weights and MusicCoCa assets are distributed separately and are subject to their upstream model terms.
+- MRTIPlug2Demo and MRTIPlug2Embedded are built with iPlug2, which includes WDL, RtAudio and RtMidi, under the licenses in `jam/vendor/iPlug2`. The app archives include iPlug2's `LICENSE-iPlug2.txt`, and MRTIPlug2Demo's VST3 is built with the Steinberg VST3 SDK under its MIT license (`LICENSE-VST3-SDK.txt`). MRTIPlug2Embedded carries the darius runtime with that runtime's own notices.

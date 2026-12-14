@@ -62,7 +62,12 @@ struct StartOptions {
   bool liveStyles = false;
   SoundControls controls;
   std::filesystem::path traceCsv;
+  // A folder holding the MRT runtime runs MRT3 in this process instead of
+  // connecting to a server. The embedded app also names its model files and
+  // device; when these are empty, the MRT_* environment variables apply.
   std::filesystem::path localRuntime;
+  std::filesystem::path modelFile, codecFile, musiccocaDirectory;
+  std::string backend;
 };
 
 std::filesystem::path localRuntimeDirectory();
@@ -84,6 +89,8 @@ public:
   uint32_t lead() const { return lead_.load(); }
   int blockTimeTenths() const { return blockTime_.load(); }
   std::string message() const;
+  // The device a local session runs on, such as cuda or metal.
+  std::string device() const;
 private:
   void run(StartOptions options);
   void runLocal(const StartOptions& options, std::ofstream& trace);
@@ -101,6 +108,7 @@ private:
   std::thread worker_;
   mutable std::mutex messageMutex_;
   std::string message_;
+  std::string device_;
   std::mutex stylesMutex_;
   LivePrompts styles_;
   std::atomic<uint64_t> styleRevision_{0};
