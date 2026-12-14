@@ -19,6 +19,21 @@ Priming is optional. For DAW audio that starts on a downbeat, pass its BPM, the 
 
 Send the percent-encoded JSON in `X-MRT-Settings` and the WAV as the body of `POST /render`. Use stereo 48 kHz PCM16 for the Spark development bridge. The native Darius server also accepts other supported sample rates and mono. Omit `priming` or set `bars` to `0` for a baseline. The CLI exposes `--prime-bpm`, `--prime-bars`, and `--beats-per-bar` on `mrt-generate --wav`. No tempo is assumed for standalone files.
 
+## Sound controls
+
+The native server also reads optional sampling and guidance settings. Leaving them out gives the same result as earlier releases.
+
+| Key | Default | Range | Effect |
+|---|---|---|---|
+| `seed` | 0 | 0 to 4294967295 | The same seed and settings repeat a render exactly. The response echoes it in `X-MRT-Seed`. |
+| `temperature` | 1 | 0 to 10 | Lower is steadier and more repetitive. 0 always picks the most likely token. |
+| `topK` | 30 | 1 to 1024 | How many candidates each step chooses from. |
+| `styleGuidance` | 1.4 | -1 to 4, steps of 0.2 | How firmly MRT3 follows the style prompts. |
+| `audioGuidance` | 0.6 | 0 to 2, steps of 0.1 | How closely MRT3 follows the input audio. |
+| `roleGuidance` | 3.6 | -1 to 4, steps of 0.2 | How strictly MRT3 keeps to the role. |
+
+MRT3 was trained across these guidance ranges, and each value rounds to the nearest step. The server rejects values outside them. The seed also seeds MusicCoCa's text mapper, so it changes how prompts are encoded as well as how tokens are sampled.
+
 ## Eight bars at 84 BPM
 
 All three Spark comparisons returned 1,097,143 samples per channel. Two bars prepended 274,286 samples and four bars prepended 548,571. Both primed versions had accompaniment in the opening 320 ms, which was silent in the zero-bar version because of the normal model advance. Priming remains opt-in while the musical results are compared.

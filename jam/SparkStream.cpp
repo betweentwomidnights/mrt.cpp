@@ -27,7 +27,7 @@ struct HttpHandle {
 class Socket {
 public:
   explicit Socket(uint16_t port) {
-    session_.value = WinHttpOpen(L"MRT3 Jam", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    session_.value = WinHttpOpen(L"MRTIPlug2Demo", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                 nullptr, nullptr, 0);
     if (!session_.value) fail("Open WinHTTP", GetLastError());
     WinHttpSetTimeouts(session_.value, 3000, 3000, 3000, 10000);
@@ -120,6 +120,19 @@ std::string quoteJson(const std::string& text) {
   return result + '"';
 }
 
+std::string number(float value) {
+  char text[32];
+  const auto end = std::to_chars(text, text + sizeof(text), value).ptr;
+  return std::string(text, end);
+}
+
+// JSON members for a start or controls message, without braces.
+std::string controlsJson(const SoundControls& controls) {
+  return "\"temperature\":" + number(controls.temperature) + ",\"topK\":" + std::to_string(controls.topK) +
+         ",\"styleGuidance\":" + number(controls.styleGuidance) + ",\"audioGuidance\":" +
+         number(controls.audioGuidance) + ",\"roleGuidance\":" + number(controls.roleGuidance);
+}
+
 bool readyFlag(const std::string& message, const char* name) {
   const auto field = message.find(name);
   if (field == std::string::npos) return false;
@@ -129,12 +142,18 @@ bool readyFlag(const std::string& message, const char* name) {
   return value != std::string::npos && message.compare(value, 4, "true") == 0;
 }
 
-uint32_t warmUp(Socket& socket, StartOptions options, const std::string& styles) {
+struct Session {
+  uint32_t lead = 0;
+  bool controls = false;
+};
+
+Session warmUp(Socket& socket, StartOptions options, const std::string& styles) {
   constexpr const char* models[]{"base", "dnb-lora-10", "dnb-lora-full"};
   constexpr const char* roles[]{"bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "bass+drums+other"};
   auto config = std::string("{\"type\":\"start\",\"prompts\":[],\"earlyOutput\":true,\"model\":\"")
       + models[std::clamp(options.model, 0, 2)] + "\",\"role\":\"" + roles[std::clamp(options.role, 0, 6)] + '"';
   if (options.liveStyles) config += ",\"styles\":" + styles;
+  config += ',' + controlsJson(options.controls);
   if (!options.traceCsv.empty()) config += ",\"timing\":true";
   config += '}';
   socket.send(config.data(), config.size(), true);
@@ -154,7 +173,7 @@ uint32_t warmUp(Socket& socket, StartOptions options, const std::string& styles)
       if (first != std::string::npos &&
           std::from_chars(message.data() + first, message.data() + message.size(), lead).ec == std::errc{} &&
           lead > 0 && lead < slots)
-        return lead;
+        return {lead, readyFlag(message, "\"controls\"")};
       break;
     }
     if (message.find("\"loading\"") == std::string::npos)
@@ -217,6 +236,19 @@ void SparkStream::setStyles(const LivePrompts& prompts) {
   ++styleRevision_;
 }
 
+void SparkStream::setControls(const SoundControls& controls) {
+  std::lock_guard<std::mutex> lock(controlsMutex_);
+  if (controls == controls_) return;
+  controls_ = controls;
+  ++controlsRevision_;
+}
+
+SoundControls SparkStream::controls(uint64_t& revision) {
+  std::lock_guard<std::mutex> lock(controlsMutex_);
+  revision = controlsRevision_.load();
+  return controls_;
+}
+
 LivePrompts SparkStream::styles(uint64_t& revision) {
   std::lock_guard<std::mutex> lock(stylesMutex_);
   revision = styleRevision_.load();
@@ -263,8 +295,10 @@ void SparkStream::runLocal(const StartOptions& options, std::ofstream& trace) {
     trace << "epoch,input_sequence,playback_sequence,capture_to_reply_us,processing_us,"
              "encode_us,transformer_us,decode_us,filled_with_silence,style_changed\n";
   try {
-    uint64_t sentStyle = 0;
-    LocalStream engine(options, options.liveStyles ? styles(sentStyle) : LivePrompts{});
+    uint64_t sentStyle = 0, sentControls = 0;
+    auto startOptions = options;
+    startOptions.controls = controls(sentControls);
+    LocalStream engine(startOptions, options.liveStyles ? styles(sentStyle) : LivePrompts{});
     constexpr auto lead = MRT_STREAM_LEAD_V1;
     const auto epoch = beginSession(lead);
     uint32_t sequence = 0;
@@ -298,6 +332,7 @@ void SparkStream::runLocal(const StartOptions& options, std::ofstream& trace) {
       while (sequence != input.sequence && phase() == Phase::live) process({epoch, sequence++}, true, false);
       if (phase() != Phase::live) break;
       if (options.liveStyles && styleRevision_ != sentStyle) engine.setStyles(styles(sentStyle));
+      if (controlsRevision_ != sentControls) engine.setControls(controls(sentControls));
       bool changedStyle = false;
       if (auto notice = engine.applyStyles()) {
         changedStyle = notice->empty();
@@ -354,9 +389,12 @@ void SparkStream::run(StartOptions options) {
   while (phase() != Phase::closing) {
     try {
       Socket socket(options.port);
-      uint64_t sentStyle = 0;
+      uint64_t sentStyle = 0, sentControls = 0;
       const auto styles = options.liveStyles ? styleJson(sentStyle) : std::string{};
-      const auto lead = warmUp(socket, options, styles);
+      auto startOptions = options;
+      startOptions.controls = controls(sentControls);
+      const auto session = warmUp(socket, startOptions, styles);
+      const auto lead = session.lead;
       const auto epoch = beginSession(lead);
       if (!epoch) break;
 
@@ -374,13 +412,19 @@ void SparkStream::run(StartOptions options) {
       std::thread sender([&] {
         uint32_t sent = 0;
         Block input;
-        auto nextStyle = Clock::now();
+        auto nextStyle = Clock::now(), nextControls = Clock::now();
         try {
           while (exchanging && phase() == Phase::live) {
             if (options.liveStyles && styleRevision_ != sentStyle && Clock::now() >= nextStyle) {
               auto message = "{\"type\":\"style\",\"styles\":" + styleJson(sentStyle) + '}';
               socket.send(message.data(), message.size(), true);
               nextStyle = Clock::now() + 80ms;
+            }
+            // Servers that predate live controls would end the stream on this message.
+            if (session.controls && controlsRevision_ != sentControls && Clock::now() >= nextControls) {
+              auto message = "{\"type\":\"controls\"," + controlsJson(controls(sentControls)) + '}';
+              socket.send(message.data(), message.size(), true);
+              nextControls = Clock::now() + 40ms;
             }
             if (sent - received.load() >= window || !capture_.pop(input)) {
               std::this_thread::sleep_for(1ms);

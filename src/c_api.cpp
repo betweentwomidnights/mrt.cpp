@@ -25,14 +25,14 @@ struct mrt_context {
 };
 
 struct mrt_stream {
-    mrt::StyleTokens style;
+    mrt::StreamControls controls;
     mrt::AccompanimentStream engine;
     mrt::EarlyStream timeline;
     bool advance_pending = false;
     bool failed = false;
 
-    mrt_stream(const mrt::OfflineRender & settings, mrt::Conditioning condition, mrt::StyleTokens tokens)
-        : style(tokens), engine(settings, condition, [this] { return style; }), timeline(engine, mrt::max_stream_lead) {}
+    mrt_stream(const mrt::OfflineRender & settings, int32_t role, mrt::StreamControls initial)
+        : controls(initial), engine(settings, role, [this] { return controls; }), timeline(engine, mrt::max_stream_lead) {}
 };
 
 namespace {
@@ -44,8 +44,17 @@ template <typename T>
 void initialize(T * value, size_t prefix, T defaults = {}) {
     if (!value || value->size < prefix) return;
     defaults.size = value->size;
-    std::memcpy(value, &defaults, prefix);
+    std::memcpy(value, &defaults, std::min<size_t>(value->size, sizeof(T)));
 }
+
+// Whether a caller's size-tagged struct reaches past an optional trailing field.
+template <typename T, typename F>
+bool has(const T & value, const F T::* field) {
+    const auto end = reinterpret_cast<const char *>(&(value.*field)) - reinterpret_cast<const char *>(&value) + sizeof(F);
+    return value.size >= end;
+}
+
+constexpr float default_style_guidance = 1.4f, default_audio_guidance = 0.6f, default_role_guidance = 3.6f;
 
 void MRT_CALL error_init(mrt_error_v1 * error) {
     initialize(error, MRT_ERROR_V1_MIN_SIZE);
@@ -101,6 +110,9 @@ void MRT_CALL request_init(mrt_render_request_v1 * request) {
     defaults.top_k = 30;
     defaults.beats_per_bar = 4;
     defaults.prompt_stride = sizeof(mrt_prompt_v1);
+    defaults.style_guidance = default_style_guidance;
+    defaults.audio_guidance = default_audio_guidance;
+    defaults.role_guidance = default_role_guidance;
     initialize(request, MRT_RENDER_REQUEST_V1_MIN_SIZE, defaults);
 }
 
@@ -175,15 +187,11 @@ mrt::StyleTokens checked_tokens(const int32_t *tokens, uint32_t count) {
     return result;
 }
 
-mrt::Conditioning accompaniment_condition(int32_t role, const mrt::StyleTokens & tokens) {
-    mrt::Conditioning condition{};
-    std::copy(tokens.begin(), tokens.end(), condition.begin());
-    constexpr auto role_index = mrt::style_levels + mrt::audio_levels;
-    condition[role_index] = role;
-    condition[role_index + 1] = 12;
-    condition[role_index + 2] = 6;
-    condition[role_index + 3] = 23;
-    return condition;
+// Guidance from a caller's struct, or the recommended bins when it predates the fields.
+template <typename T>
+mrt::Guidance requested_guidance(const T & value) {
+    if (!has(value, &T::role_guidance)) return {};
+    return mrt::guidance_bins(value.style_guidance, value.audio_guidance, value.role_guidance);
 }
 
 bool valid_sampling(int32_t role, uint32_t top_k, float temperature) {
@@ -240,6 +248,7 @@ mrt_status_v1 MRT_CALL render(mrt_context * context, const mrt_render_request_v1
             !valid_sampling(request->role, request->top_k, request->temperature)) {
             throw std::invalid_argument("invalid offline render request or result buffer");
         }
+        const auto guidance = requested_guidance(*request);
         auto settings = context->settings;
         settings.sampling = {request->temperature, static_cast<int>(request->top_k), request->seed};
         settings.priming = {request->bpm, request->prime_bars, request->beats_per_bar};
@@ -252,7 +261,7 @@ mrt_status_v1 MRT_CALL render(mrt_context * context, const mrt_render_request_v1
         settings.priming.bars = mrt::complete_prime_bars(static_cast<size_t>(request->input_frames),
                                                         request->input_sample_rate, settings.priming);
         const auto tokens = style_tokens(*context, *request);
-        const auto condition = accompaniment_condition(request->role, tokens);
+        const auto condition = mrt::accompaniment_condition(request->role, tokens, guidance);
         const auto rendered = mrt::render_offline(settings, std::move(stereo), condition,
             [&](mrt::RenderStage stage, size_t completed, size_t total) {
                 if (request->progress) request->progress(request->callback_user, static_cast<uint32_t>(stage), completed, total);
@@ -283,7 +292,20 @@ void MRT_CALL stream_config_init(mrt_stream_config_v1 * config) {
     defaults.temperature = 1;
     defaults.top_k = 30;
     std::fill_n(defaults.style_tokens, MRT_STYLE_LEVELS_V1, -1);
+    defaults.style_guidance = default_style_guidance;
+    defaults.audio_guidance = default_audio_guidance;
+    defaults.role_guidance = default_role_guidance;
     initialize(config, MRT_STREAM_CONFIG_V1_MIN_SIZE, defaults);
+}
+
+void MRT_CALL stream_controls_init(mrt_stream_controls_v1 * controls) {
+    mrt_stream_controls_v1 defaults{};
+    defaults.temperature = 1;
+    defaults.top_k = 30;
+    defaults.style_guidance = default_style_guidance;
+    defaults.audio_guidance = default_audio_guidance;
+    defaults.role_guidance = default_role_guidance;
+    initialize(controls, MRT_STREAM_CONTROLS_V1_MIN_SIZE, defaults);
 }
 
 mrt_status_v1 MRT_CALL stream_create(const mrt_context * context, const mrt_stream_config_v1 * config,
@@ -298,7 +320,9 @@ mrt_status_v1 MRT_CALL stream_create(const mrt_context * context, const mrt_stre
         auto settings = context->settings;
         settings.sampling = {config->temperature, static_cast<int>(config->top_k), config->seed};
         mrt::default_codec_precision(settings.backend);
-        auto stream = std::make_unique<mrt_stream>(settings, accompaniment_condition(config->role, tokens), tokens);
+        const mrt::StreamControls initial{tokens, requested_guidance(*config), config->temperature,
+                                          static_cast<int>(config->top_k)};
+        auto stream = std::make_unique<mrt_stream>(settings, config->role, initial);
         stream->timeline.warm_up();
         *out = stream.release();
     });
@@ -326,7 +350,23 @@ void check_stream(const mrt_stream * stream) {
 mrt_status_v1 MRT_CALL stream_set_style(mrt_stream * stream, const int32_t * tokens, uint32_t count, mrt_error_v1 * error) {
     return boundary(error, [&] {
         check_stream(stream);
-        stream->style = checked_tokens(tokens, count);
+        stream->controls.style = checked_tokens(tokens, count);
+    });
+}
+
+mrt_status_v1 MRT_CALL stream_set_controls(mrt_stream * stream, const mrt_stream_controls_v1 * controls,
+                                           mrt_error_v1 * error) {
+    return boundary(error, [&] {
+        check_stream(stream);
+        if (!controls || controls->size < MRT_STREAM_CONTROLS_V1_MIN_SIZE ||
+            !valid_sampling(MRT_ROLE_ALL, controls->top_k, controls->temperature)) {
+            throw std::invalid_argument("invalid stream controls");
+        }
+        const auto guidance = mrt::guidance_bins(controls->style_guidance, controls->audio_guidance,
+                                                 controls->role_guidance);
+        stream->controls.guidance = guidance;
+        stream->controls.temperature = controls->temperature;
+        stream->controls.top_k = static_cast<int>(controls->top_k);
     });
 }
 
@@ -371,7 +411,7 @@ mrt_status_v1 MRT_CALL stream_advance(mrt_stream * stream, const float * audio, 
 
 const mrt_stream_api_v1 stream_api{
     sizeof(mrt_stream_api_v1), MRT_STREAM_ABI_VERSION_1, stream_config_init, stream_create, stream_destroy,
-    stream_encode_style, stream_set_style, stream_reply, stream_advance
+    stream_encode_style, stream_set_style, stream_reply, stream_advance, stream_controls_init, stream_set_controls
 };
 
 }  // namespace

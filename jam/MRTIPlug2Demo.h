@@ -5,12 +5,13 @@
 
 enum Params {
   kModel, kGuitarInput, kDelay, kDry, kWet, kRole, kStyleWeight,
-  kInputGain = kStyleWeight + mrtjam::maxStyles, kSource, kParams
+  kInputGain = kStyleWeight + mrtjam::maxStyles, kSource,
+  kStyleGuidance, kAudioGuidance, kRoleGuidance, kTemperature, kTopK, kParams
 };
 
-class MrtJam final : public iplug::Plugin {
+class MRTIPlug2Demo final : public iplug::Plugin {
 public:
-  explicit MrtJam(const iplug::InstanceInfo& info);
+  explicit MRTIPlug2Demo(const iplug::InstanceInfo& info);
   void ProcessBlock(iplug::sample** inputs, iplug::sample** outputs, int frames) override;
   void OnReset() override;
   void OnIdle() override;
@@ -24,6 +25,7 @@ private:
   void updateStyleRows(iplug::igraphics::IGraphics& graphics);
   void publishStyles();
   void rollStyle(int row);
+  mrtjam::SoundControls soundControls() const;
   const std::filesystem::path localRuntime_ = mrtjam::localRuntimeDirectory();
   const uint16_t loopbackPort_ = mrtjam::configuredLoopbackPort();
   const std::string endpoint_ = "127.0.0.1:" + std::to_string(loopbackPort_);

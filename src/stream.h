@@ -12,17 +12,24 @@ namespace mrt {
 using StreamTiming = std::array<uint32_t, 3>;
 constexpr std::size_t max_stream_lead = accompaniment_advance_frames - 3;
 
+// What a live stream reads before each frame. The seed and role stay fixed.
+struct StreamControls {
+    StyleTokens style;
+    Guidance guidance;
+    float temperature = 1;
+    int top_k = 30;
+};
+
 class AccompanimentStream {
 public:
-    AccompanimentStream(const OfflineRender & settings, Conditioning conditioning,
-                        std::function<StyleTokens()> style);
+    AccompanimentStream(const OfflineRender & settings, int role, std::function<StreamControls()> controls);
     bool push(const PCMFrame & input, PCMFrame & output, StreamTiming * timing = nullptr);
     bool flush_decoder(PCMFrame & output);
 
 private:
     Sampling sampling_;
     Conditioning condition_;
-    std::function<StyleTokens()> style_;
+    std::function<StreamControls()> controls_;
     std::mt19937 rng_;
     SpectroStream codec_;
     Model model_;

@@ -20,7 +20,7 @@ public:
       PWSTR music = nullptr;
       if (FAILED(SHGetKnownFolderPath(FOLDERID_Music, KF_FLAG_DEFAULT, nullptr, &music)))
         throw std::runtime_error("Could not find your Music folder");
-      directory = std::filesystem::path(music) / L"MRT3 Jam";
+      directory = std::filesystem::path(music) / L"MRTIPlug2Demo";
       CoTaskMemFree(music);
     }
     std::filesystem::create_directories(directory);
@@ -30,7 +30,7 @@ public:
     swprintf_s(filename, L"Take-%04d%02d%02d-%02d%02d%02d-%03d.wav",
                now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
     file_.open(directory / filename, std::ios::binary | std::ios::trunc);
-    if (!file_) throw std::runtime_error("Could not open a WAV in Music/MRT3 Jam");
+    if (!file_) throw std::runtime_error("Could not open a WAV in Music/MRTIPlug2Demo");
     bytes_ = 0;
     file_.write("RIFF", 4);
     value<uint32_t>(36);
