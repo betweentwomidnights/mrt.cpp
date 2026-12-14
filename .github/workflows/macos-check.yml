@@ -1,8 +1,10 @@
 name: Darius macOS build
 
-# Builds and tests the Apple Silicon package unsigned. The release archive is
-# built, signed and notarized on a Mac with ci/package-macos.py --require-signing
-# and attached by hand; see docs/DISTRIBUTION.md.
+# Builds and tests the Apple Silicon package. When the Developer ID and notary
+# secrets are available (not on pull requests from forks), it is also signed and
+# notarized, the same way sa3.cpp's macOS release is. The release archive itself
+# is still built on a Mac with ci/package-macos.py --require-signing and attached
+# by hand; see docs/DISTRIBUTION.md.
 on:
   workflow_dispatch:
   pull_request:
@@ -15,6 +17,9 @@ jobs:
     name: macos-arm64 Metal
     runs-on: macos-15
     timeout-minutes: 90
+    env:
+      # Whether the Developer ID and notary secrets exist, without exposing them to every step.
+      HAVE_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.APPLE_NOTARY_KEY_P8 != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,14 +29,59 @@ jobs:
           python-version: '3.12'
       - name: Install build tools
         run: brew install ninja
+
+      # The Developer ID identity goes into a throwaway keychain that only codesign may
+      # use, and the keychain and key files are deleted when the job ends.
+      - name: Import the Developer ID certificate
+        if: env.HAVE_SIGNING == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          keychain="$RUNNER_TEMP/mrt-signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+          identity="$(security find-identity -v -p codesigning "$keychain" | grep "Developer ID Application" | grep "($APPLE_TEAM_ID)" | head -1 | awk '{print $2}')"
+          [ -n "$identity" ] || { echo "no Developer ID Application identity for team $APPLE_TEAM_ID in the certificate"; exit 1; }
+          printf '%s' "$APPLE_NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          {
+            echo "MRT_SIGN_IDENTITY=$identity"
+            echo "MRT_NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+            echo "MRT_NOTARY_KEY_ID=$APPLE_NOTARY_KEY_ID"
+            echo "MRT_NOTARY_ISSUER=$APPLE_NOTARY_ISSUER_ID"
+            echo "SIGNING_KEYCHAIN=$keychain"
+          } >> "$GITHUB_ENV"
+
       - name: Build, stage, and verify the package
         # Hosted runners are virtual machines, so Metal may not be usable there.
         run: |
-          python3 ci/package-macos.py --build-dir "$RUNNER_TEMP/mrt-build" --output-dir dist-macos --allow-no-metal
+          args=(--build-dir "$RUNNER_TEMP/mrt-build" --output-dir dist-macos --allow-no-metal)
+          [ "$HAVE_SIGNING" = true ] && args+=(--require-signing)
+          python3 ci/package-macos.py "${args[@]}"
           (cd dist-macos && shasum -a 256 -c SHA256SUMS-macos)
+          echo "PACKAGE_KIND=$([ "$HAVE_SIGNING" = true ] && echo signed || echo unsigned)" >> "$GITHUB_ENV"
+
+      - name: Remove the signing keychain
+        if: always() && env.SIGNING_KEYCHAIN != ''
+        run: |
+          security delete-keychain "$SIGNING_KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/notary.p8"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: darius-macos-arm64-unsigned
+          name: darius-macos-arm64-${{ env.PACKAGE_KIND }}
           path: |
             dist-macos/*.zip
             dist-macos/SHA256SUMS-macos
