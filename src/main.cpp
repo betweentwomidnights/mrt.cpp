@@ -52,7 +52,7 @@ void usage(std::ostream & out) {
         << "       mrt-generate --wav MODEL.gguf CODEC.gguf INPUT.wav OUTPUT.wav [options]\n"
         << "       mrt-generate --stream MODEL.gguf CODEC.gguf INPUT.wav OUTPUT.wav [--pace] [options]\n"
         << "       mrt-generate --stream MODEL.gguf CODEC.gguf - - [options]\n"
-        << "  --backend cpu|cuda|vulkan  GGML backend (default cpu)\n"
+        << "  --backend cpu|cuda|vulkan|metal  GGML backend (default cpu)\n"
         << "  --threads N          CPU thread count (default 8)\n"
         << "  --temperature T      Sampling temperature, 0 for greedy (default 1)\n"
         << "  --top-k K            Top-k, 1 to 1024 (default 30)\n"
@@ -173,7 +173,7 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         }
     }
     if (mrt::backend_device_name(result.backend).empty()) {
-        throw std::runtime_error("backend must be cpu, cuda, vulkan, or an exact CUDA/Vulkan device name");
+        throw std::runtime_error("backend must be cpu, cuda, vulkan, metal, or an exact CUDA/Vulkan/MTL device name");
     }
     if (result.threads < 1 || !std::isfinite(result.temperature) || result.temperature < 0
         || result.top_k < 1 || result.top_k > mrt::codebook_size) {

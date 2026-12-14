@@ -1,0 +1,178 @@
+name: Darius macOS build
+
+# Builds and tests the Apple Silicon package. When the Developer ID and notary
+# secrets are available (not on pull requests from forks), it is also signed and
+# notarized, the same way sa3.cpp's macOS release is. A published release builds
+# its tag, must be signed, and attaches the archive and SHA256SUMS-macos to the
+# release. If no hosted runner has started a release build after 15 minutes,
+# the fallback job hands it to the maintainer's Mac; a dispatch with
+# macos_runner=self-hosted and release_tag set does the same by hand.
+on:
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: where the package builds; self-hosted is the maintainer's Mac, for when no hosted macOS runner is free
+        required: false
+        type: choice
+        options: [hosted, self-hosted]
+        default: hosted
+      release_tag:
+        description: a published release to build and attach the signed archive to, such as v0.3.0; empty for a check
+        required: false
+        type: string
+        default: ''
+  pull_request:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  # GitHub has no "this runner, or else that one". While a release's hosted
+  # build waits for a runner, this job watches it. If it still hasn't started
+  # after 15 minutes, the job dispatches this workflow on the maintainer's Mac
+  # with the same tag, then cancels this run, so a hosted runner that frees up
+  # later can't build and attach a second copy. If the Mac is offline, the
+  # dispatched run waits for it.
+  fallback:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.macos_runner != 'self-hosted')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: write
+    steps:
+      - name: Hand the build to the maintainer's Mac if no hosted runner takes it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          WAIT_MINUTES: 15
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            status="$(gh api "$jobs" --jq '.jobs[] | select(.name == "macos-arm64 Metal") | .status' || true)"
+            case "$status" in
+              queued|waiting|pending|requested|'') sleep 30 ;;
+              *) echo "a hosted runner took the build ($status)"; exit 0 ;;
+            esac
+          done
+          echo "no hosted macOS runner after $WAIT_MINUTES minutes: building $RELEASE_TAG on the maintainer's Mac"
+          gh workflow run macos-check.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_TAG" \
+            -f macos_runner=self-hosted -f release_tag="$RELEASE_TAG"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  package:
+    name: macos-arm64 Metal
+    # Hosted macOS arm64 runners are often unavailable. A dispatch with
+    # macos_runner=self-hosted builds on the maintainer's M4 instead, as sa3.cpp's
+    # release does. Only a dispatch can choose it: anything a pull request starts
+    # has no inputs and runs hosted.
+    runs-on: ${{ inputs.macos_runner == 'self-hosted' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'macos-15' }}
+    timeout-minutes: ${{ inputs.macos_runner == 'self-hosted' && 180 || 90 }}
+    env:
+      SELF_HOSTED: ${{ inputs.macos_runner == 'self-hosted' }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+      # Whether the Developer ID and notary secrets exist, without exposing them to every step.
+      HAVE_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.APPLE_NOTARY_KEY_P8 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG || github.ref }}
+          submodules: recursive
+      # A self-hosted Mac uses its own python3 and Ninja.
+      - uses: actions/setup-python@v5
+        if: env.SELF_HOSTED != 'true'
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        run: command -v ninja || brew install ninja
+
+      # The Developer ID identity goes into a throwaway keychain that only codesign may
+      # use, and the keychain and key files are deleted when the job ends.
+      - name: Import the Developer ID certificate
+        if: env.HAVE_SIGNING == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          keychain="$RUNNER_TEMP/mrt-signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          # The search list as it was, for the cleanup step to restore: on a
+          # self-hosted Mac it is the maintainer's own.
+          security list-keychains -d user | tr -d '"' | sed 's/^ *//' > "$RUNNER_TEMP/keychains-before"
+          security list-keychains -d user -s "$keychain" $(cat "$RUNNER_TEMP/keychains-before")
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+          identity="$(security find-identity -v -p codesigning "$keychain" | grep "Developer ID Application" | grep "($APPLE_TEAM_ID)" | head -1 | awk '{print $2}')"
+          [ -n "$identity" ] || { echo "no Developer ID Application identity for team $APPLE_TEAM_ID in the certificate"; exit 1; }
+          printf '%s' "$APPLE_NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          {
+            echo "MRT_SIGN_IDENTITY=$identity"
+            echo "MRT_NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+            echo "MRT_NOTARY_KEY_ID=$APPLE_NOTARY_KEY_ID"
+            echo "MRT_NOTARY_ISSUER=$APPLE_NOTARY_ISSUER_ID"
+            echo "SIGNING_KEYCHAIN=$keychain"
+          } >> "$GITHUB_ENV"
+
+      - name: Build, stage, and verify the package
+        # Hosted runners are virtual machines, so Metal may not be usable there.
+        # A self-hosted Mac has a real GPU, so its package must find Metal.
+        run: |
+          rm -rf dist-macos
+          args=(--build-dir "$RUNNER_TEMP/mrt-build" --output-dir dist-macos)
+          [ "$SELF_HOSTED" = true ] || args+=(--allow-no-metal)
+          [ "$HAVE_SIGNING" = true ] && args+=(--require-signing)
+          if [ -n "$RELEASE_TAG" ]; then
+            [ "$HAVE_SIGNING" = true ] || { echo "a release archive must be signed and notarized"; exit 1; }
+            args+=(--tag "$RELEASE_TAG")
+          fi
+          python3 ci/package-macos.py "${args[@]}"
+          (cd dist-macos && shasum -a 256 -c SHA256SUMS-macos)
+          echo "PACKAGE_KIND=$([ "$HAVE_SIGNING" = true ] && echo signed || echo unsigned)" >> "$GITHUB_ENV"
+
+      - name: Remove the signing keychain
+        if: always() && env.SIGNING_KEYCHAIN != ''
+        run: |
+          if [ -s "$RUNNER_TEMP/keychains-before" ]; then
+            security list-keychains -d user -s $(cat "$RUNNER_TEMP/keychains-before") || true
+          fi
+          security delete-keychain "$SIGNING_KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/keychains-before" "$RUNNER_TEMP/notary.p8"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darius-macos-arm64-${{ env.PACKAGE_KIND }}
+          path: |
+            dist-macos/*.zip
+            dist-macos/SHA256SUMS-macos
+          if-no-files-found: error
+
+  attach-release:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: darius-macos-arm64-signed
+          path: dist-macos
+      - name: Attach the checked archive to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          (cd dist-macos && sha256sum -c SHA256SUMS-macos)
+          gh release upload "$RELEASE_TAG" dist-macos/*.zip dist-macos/SHA256SUMS-macos --repo "$GITHUB_REPOSITORY"

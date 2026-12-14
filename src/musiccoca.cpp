@@ -10,6 +10,8 @@
 #include "sentencepiece_processor.h"
 #ifdef _WIN32
 #include <icu.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
 #else
 #include "unicode/ucasemap.h"
 #endif
@@ -195,6 +197,31 @@ std::string lowercase(const std::string & text) {
     if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max() - 1)) {
         throw std::runtime_error("MusicCoCa prompt is too large");
     }
+#ifdef __APPLE__
+    // CoreFoundation applies the same locale-independent Unicode full case
+    // mapping as ICU's root locale (it is built on ICU), without linking ICU.
+    Owned<CFMutableStringRef, CFRelease> string(CFStringCreateMutable(kCFAllocatorDefault, 0));
+    if (!string) {
+        throw std::runtime_error("could not initialize Unicode lowercase");
+    }
+    Owned<CFStringRef, CFRelease> source(CFStringCreateWithBytes(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(text.data()), static_cast<CFIndex>(text.size()),
+        kCFStringEncodingUTF8, false));
+    if (!source) {
+        throw std::runtime_error("MusicCoCa prompt is not valid UTF-8");
+    }
+    CFStringAppend(string.get(), source.get());
+    CFStringLowercase(string.get(), nullptr);
+    const CFRange range = CFRangeMake(0, CFStringGetLength(string.get()));
+    CFIndex size = 0;
+    CFStringGetBytes(string.get(), range, kCFStringEncodingUTF8, 0, false, nullptr, 0, &size);
+    std::string lowered(static_cast<size_t>(size), '\0');
+    if (CFStringGetBytes(string.get(), range, kCFStringEncodingUTF8, 0, false,
+                         reinterpret_cast<UInt8 *>(lowered.data()), size, nullptr) != range.length) {
+        throw std::runtime_error("could not lowercase MusicCoCa prompt");
+    }
+    return lowered;
+#else
     UErrorCode status = U_ZERO_ERROR;
     Owned<UCaseMap *, ucasemap_close> map(ucasemap_open("", 0, &status));
     if (U_FAILURE(status)) {
@@ -211,6 +238,7 @@ std::string lowercase(const std::string & text) {
         throw std::runtime_error("could not lowercase MusicCoCa prompt");
     }
     return lowered;
+#endif
 }
 
 void normalize(StyleEmbedding & embedding) {

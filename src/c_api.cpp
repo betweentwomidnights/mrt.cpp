@@ -140,7 +140,7 @@ mrt_status_v1 MRT_CALL context_create(const mrt_context_config_v1 * config, mrt_
         context->settings.backend = config->backend;
         context->settings.threads = static_cast<int>(config->threads);
         if (mrt::backend_device_name(context->settings.backend).empty()) {
-            throw std::invalid_argument("backend must be cpu, cuda, vulkan, or an exact CUDA/Vulkan device name");
+            throw std::invalid_argument("backend must be cpu, cuda, vulkan, metal, or an exact CUDA/Vulkan/MTL device name");
         }
         if (config->musiccoca_directory) context->musiccoca_directory = config->musiccoca_directory;
         *out = context.release();
