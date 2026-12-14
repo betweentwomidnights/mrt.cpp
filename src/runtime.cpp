@@ -20,7 +20,8 @@ std::string_view backend_device_name(std::string_view name) {
     if (name == "cpu") return "CPU";
     if (name == "cuda") return "CUDA0";
     if (name == "vulkan") return "Vulkan0";
-    if (name == "metal") return "MTL0";
+    // gary4local passes ggml's Metal registry name for every native service.
+    if (name == "metal" || name == "MTL") return "MTL0";
     const auto length = name.find_first_of("0123456789");
     if (length == std::string_view::npos) return {};
     const auto prefix = name.substr(0, length);
