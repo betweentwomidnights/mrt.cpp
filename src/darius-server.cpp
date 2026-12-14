@@ -27,7 +27,8 @@
 namespace {
 
 constexpr std::size_t max_body = 256 * 1024 * 1024;
-constexpr std::size_t max_frames = 600 * mrt::codec_sample_rate;
+// The longest MRT_MAX_SECONDS may be.
+constexpr int max_render_seconds = 600;
 constexpr std::size_t audio_bytes = 2 * mrt::PCMFrame{}.size();
 using Json = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
 using MutableJson = std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)>;
@@ -36,6 +37,18 @@ using Styles = std::vector<std::pair<std::string, float>>;
 std::string env(const char *name, std::string missing = {}) {
     if (const char *value = std::getenv(name)) return value;
     return missing;
+}
+
+// How much of a source an offline render accompanies. Longer audio is rendered
+// up to this many seconds, so a host can bound how long one request holds the
+// GPU.
+int max_seconds() {
+    const auto value = env("MRT_MAX_SECONDS");
+    if (value.empty()) return max_render_seconds;
+    const int seconds = mrt::number<int>(value);
+    if (seconds < 1 || seconds > max_render_seconds)
+        throw std::invalid_argument("MRT_MAX_SECONDS must be between 1 and 600");
+    return seconds;
 }
 
 Json parse(std::string_view json) {
@@ -490,7 +503,8 @@ private:
 
 class OfflineEndpoint {
 public:
-    explicit OfflineEndpoint(const Paths &paths) : api_(mrt_get_api(MRT_ABI_VERSION_1)) {
+    OfflineEndpoint(const Paths &paths, int max_seconds)
+        : api_(mrt_get_api(MRT_ABI_VERSION_1)), max_seconds_(max_seconds) {
         mrt_context_config_v1 config{sizeof(config)};
         api_->context_config_init(&config);
         config.model_path = paths.model.c_str();
@@ -512,8 +526,13 @@ public:
         if (!model.empty() && model != "base") throw std::invalid_argument("choose an available model");
         const auto styles = yyjson_obj_get(root, "styles") ? live_styles(yyjson_obj_get(root, "styles")) : legacy_styles(root);
         mrt::WavExtent source;
-        const auto audio = mrt::decode_wav_stereo(request.body, mrt::codec_sample_rate, &source);
-        if (audio.size() / 2 > max_frames) throw std::invalid_argument("maximum input is ten minutes");
+        auto audio = mrt::decode_wav_stereo(request.body, mrt::codec_sample_rate, &source);
+        const auto limit = static_cast<std::size_t>(max_seconds_) * mrt::codec_sample_rate;
+        const bool truncated = audio.size() / 2 > limit;
+        if (truncated) {
+            audio.resize(2 * limit);
+            source.frames = std::min<std::size_t>(source.frames, static_cast<std::size_t>(max_seconds_) * source.sample_rate);
+        }
         mrt_render_request_v1 options{sizeof(options)};
         api_->render_request_init(&options);
         options.audio = audio.data();
@@ -552,11 +571,13 @@ public:
         std::unique_ptr<mrt_render_result_v1, decltype(api_->render_result_free)> release(&result, api_->render_result_free);
         response.set_header("X-MRT-Primed-Frames", std::to_string(result.primed_frames));
         response.set_header("X-MRT-Seed", std::to_string(options.seed));
+        if (truncated) response.set_header("X-MRT-Truncated-Seconds", std::to_string(max_seconds_));
         response.set_content(mrt::encode_wav_48k(result.audio, result.frames * result.channels), "audio/wav");
     }
 
 private:
     const mrt_api_v1 *api_;
+    const int max_seconds_;
     mrt_context *context_{};
 };
 
@@ -589,7 +610,8 @@ int main(int argc, char **argv) {
         const int port = mrt::number<int>(env("MRT_PORT", "8008"));
         if (port < 1 || port > 65535) throw std::invalid_argument("invalid MRT_PORT");
         Paths paths;
-        OfflineEndpoint offline(paths);
+        const int limit = max_seconds();
+        OfflineEndpoint offline(paths, limit);
         std::atomic<bool> busy{false};
         RenderProgress progress;
         httplib::Server server;
@@ -598,6 +620,7 @@ int main(int argc, char **argv) {
             response.set_content(std::string("{\"service\":\"darius\",\"version\":\"") + MRT_RUNTIME_VERSION +
                 "\",\"busy\":" + (busy ? "true" : "false") +
                 ",\"models\":[{\"id\":\"base\",\"label\":\"MRT3 base\"}],\"offline\":true,\"live\":true" +
+                ",\"maxSeconds\":" + std::to_string(limit) +
                 progress.member() + "}", "application/json");
         });
         server.Get("/props", [&](const auto &, auto &response) { response.set_content(props(), "application/json"); });
