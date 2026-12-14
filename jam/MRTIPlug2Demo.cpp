@@ -16,7 +16,8 @@ using namespace igraphics;
 using namespace mrtjam;
 
 namespace {
-enum Tags { kStatus = 1, kTransport, kRecord, kMeter, kRoleControl, kAddStyle, kStyleHelp, kFooter, kRows };
+enum Tags { kStatus = 1, kTransport, kRecord, kMeter, kRoleControl, kAddStyle, kStyleHelp, kFooter, kSound,
+            kRows = kSound + (kTopK - kStyleGuidance + 1) };
 enum RowControl { kPromptField, kWeightSlider, kDice, kRemoveStyle, kRowControls };
 using Text = ITextControl;
 #if defined(VST3_API)
@@ -30,7 +31,7 @@ constexpr int stateVersion = 1;
 
 // Layout, in points. The window grows by one row pitch for each style prompt.
 constexpr float left = 24, right = PLUG_WIDTH - 24, gutter = 12;
-constexpr float rowsTop = 304, rowPitch = 40, rowHeight = 30;
+constexpr float stylesTop = 411, rowsTop = 450, rowPitch = 40, rowHeight = 30;
 
 int rowTag(int row, RowControl control) { return kRows + row * kRowControls + control; }
 
@@ -108,6 +109,12 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
   // meter peaks near, not over, 100%.
   GetParam(kInputGain)->InitDouble("Input gain", 0., 0., 24., 0.5, "dB");
   GetParam(kSource)->InitEnum("Source", 0, {"This track", "Sidechain"});
+  // MRT3 was trained with these guidance ranges and steps. The defaults are its recommended values.
+  GetParam(kStyleGuidance)->InitDouble("Style guidance", 1.4, -1., 4., .2, "", IParam::kFlagStepped);
+  GetParam(kAudioGuidance)->InitDouble("Audio guidance", .6, 0., 2., .1, "", IParam::kFlagStepped);
+  GetParam(kRoleGuidance)->InitDouble("Role guidance", 3.6, -1., 4., .2, "", IParam::kFlagStepped);
+  GetParam(kTemperature)->InitDouble("Temperature", 1., 0., 2., .05);
+  GetParam(kTopK)->InitDouble("Top-k", 30., 1., 1024., 1., "", IParam::kFlagStepped, "", IParam::ShapePowCurve(3.));
 
   mMakeGraphicsFunc = [this] { return MakeGraphics(*this, PLUG_WIDTH, PLUG_HEIGHT, PLUG_FPS, GetScaleForScreen(PLUG_WIDTH, PLUG_HEIGHT)); };
   mLayoutFunc = [this](IGraphics* g) {
@@ -152,6 +159,7 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
         options.model = localRuntime_.empty() ? GetParam(kModel)->Int() : 0;
         options.role = GetParam(kRole)->Int();
         options.liveStyles = true;
+        options.controls = soundControls();
         options.traceCsv = tracePath();
         options.localRuntime = localRuntime_;
         if (stream_.start(options)) missed_ = 0;
@@ -163,9 +171,28 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
     }, "record", Button::Icon::none, 15.f)), kRecord);
 
     g->AttachControl(new IPanelControl(IRECT(left, 265, right, 266), FrameSoft()));
-    g->AttachControl(new Text(IRECT(left, 272, left + 130, 296), "style prompts", Label(16.f, COLOR_WHITE)));
-    g->AttachControl(new Text(IRECT(left + 132, 272, right - 40, 296), "", Label()), kStyleHelp);
-    g->AttachControl(at(IRECT(right - 30, 270, right, 298), new Button([this, g](IControl*) {
+    g->AttachControl(new Text(IRECT(left, 272, left + 60, 296), "sound", Label(16.f, COLOR_WHITE)));
+    g->AttachControl(new Text(IRECT(left + 62, 272, right, 296), "changes apply while you play. double-click a slider to reset it.", Label()));
+    struct SoundSlider { int param; const char* label; const char* tip; };
+    static constexpr SoundSlider sound[]{
+      {kStyleGuidance, "style guidance", "How firmly MRT3 follows the style prompts"},
+      {kAudioGuidance, "audio guidance", "How closely MRT3 follows what it hears"},
+      {kRoleGuidance, "role guidance", "How strictly MRT3 keeps to the chosen role"},
+      {kTemperature, "temperature", "Lower is steadier and more repetitive. Higher is looser and stranger."},
+      {kTopK, "top-k", "How many candidates MRT3 chooses from at each step"},
+    };
+    for (int i = 0; i < 5; ++i) {
+      const auto bounds = i < 3 ? column(304, 348, 3, i) : column(356, 400, 3, i - 3);
+      g->AttachControl(at(bounds, new Slider(sound[i].param, sound[i].label)), kSound + i)->SetTooltip(sound[i].tip);
+    }
+    g->AttachControl(at(column(356, 400, 3, 2).GetReducedFromTop(18), new Button([g](IControl*) {
+      for (int i = 0; i < 5; ++i) g->GetControlWithTag(kSound + i)->SetValueToDefault();
+    }, "defaults", Button::Icon::none, 13.f)))->SetTooltip("Return these to MRT3's recommended values");
+
+    g->AttachControl(new IPanelControl(IRECT(left, stylesTop, right, stylesTop + 1), FrameSoft()));
+    g->AttachControl(new Text(IRECT(left, stylesTop + 7, left + 130, stylesTop + 31), "style prompts", Label(16.f, COLOR_WHITE)));
+    g->AttachControl(new Text(IRECT(left + 132, stylesTop + 7, right - 40, stylesTop + 31), "", Label()), kStyleHelp);
+    g->AttachControl(at(IRECT(right - 30, stylesTop + 5, right, stylesTop + 33), new Button([this, g](IControl*) {
       const auto first = std::find(styleVisible_.begin(), styleVisible_.end(), false);
       if (first == styleVisible_.end()) return;
       *first = true;
@@ -230,6 +257,12 @@ void MRTIPlug2Demo::publishStyles() {
   stream_.setStyles(active);
 }
 
+SoundControls MRTIPlug2Demo::soundControls() const {
+  auto value = [this](int param) { return static_cast<float>(GetParam(param)->Value()); };
+  return {value(kTemperature), static_cast<int>(std::lround(GetParam(kTopK)->Value())),
+          value(kStyleGuidance), value(kAudioGuidance), value(kRoleGuidance)};
+}
+
 void MRTIPlug2Demo::rollStyle(int row) {
   struct Suggestion { int category; int roles; const char* text; };
   // The dice cycles through instrumentation, mood, and genre for each row.
@@ -286,6 +319,7 @@ void MRTIPlug2Demo::OnReset() {
 }
 
 void MRTIPlug2Demo::OnIdle() {
+  stream_.setControls(soundControls());
   auto* g = GetUI();
   if (!g) return;
   const auto phase = stream_.phase();

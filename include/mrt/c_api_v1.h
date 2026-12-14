@@ -83,6 +83,11 @@ typedef struct {
     mrt_progress_fn_v1 progress;
     mrt_cancel_fn_v1 should_cancel;
     void *callback_user;
+    /* Added in runtime 0.2.0. Guidance strengths, rounded to the model's nearest
+       step. render_request_init sets the recommended 1.4, 0.6 and 3.6. */
+    float style_guidance; /* how firmly to follow the prompts: -1 to 4, steps of 0.2 */
+    float audio_guidance; /* how closely to follow the input audio: 0 to 2, steps of 0.1 */
+    float role_guidance;  /* how strictly to keep to the role: -1 to 4, steps of 0.2 */
 } mrt_render_request_v1;
 
 typedef struct {
@@ -94,7 +99,9 @@ typedef struct {
     uint32_t channels;
 } mrt_render_result_v1;
 
-/* Frozen V1 prefixes, excluding trailing padding. Callers set size before init. */
+/* Frozen V1 prefixes, excluding trailing padding. Callers set size before init.
+   Fields after a prefix are optional: the runtime reads them only when size covers
+   them, and init fills them only when size covers them. */
 #define MRT_ERROR_V1_MIN_SIZE (offsetof(mrt_error_v1, message) + sizeof(((mrt_error_v1 *)0)->message))
 #define MRT_CONTEXT_CONFIG_V1_MIN_SIZE (offsetof(mrt_context_config_v1, threads) + sizeof(uint32_t))
 #define MRT_PROMPT_V1_MIN_SIZE (offsetof(mrt_prompt_v1, weight) + sizeof(float))
@@ -134,7 +141,21 @@ typedef struct {
     float temperature;
     uint32_t top_k;
     int32_t style_tokens[MRT_STYLE_LEVELS_V1];
+    /* Added in runtime 0.2.0, with the ranges of mrt_render_request_v1. */
+    float style_guidance;
+    float audio_guidance;
+    float role_guidance;
 } mrt_stream_config_v1;
+
+/* Added in runtime 0.2.0. What a running stream may change. */
+typedef struct {
+    uint32_t size;
+    float temperature;
+    uint32_t top_k;
+    float style_guidance;
+    float audio_guidance;
+    float role_guidance;
+} mrt_stream_controls_v1;
 
 typedef struct {
     uint32_t size;
@@ -145,6 +166,7 @@ typedef struct {
 
 #define MRT_STREAM_CONFIG_V1_MIN_SIZE (offsetof(mrt_stream_config_v1, style_tokens) + MRT_STYLE_LEVELS_V1 * sizeof(int32_t))
 #define MRT_STREAM_TIMING_V1_MIN_SIZE (offsetof(mrt_stream_timing_v1, decode_us) + sizeof(uint32_t))
+#define MRT_STREAM_CONTROLS_V1_MIN_SIZE (offsetof(mrt_stream_controls_v1, role_guidance) + sizeof(float))
 
 typedef struct {
     uint32_t size;
@@ -164,6 +186,11 @@ typedef struct {
     mrt_status_v1 (MRT_CALL *reply)(mrt_stream *, float *audio, uint32_t frames, mrt_error_v1 *);
     mrt_status_v1 (MRT_CALL *advance)(mrt_stream *, const float *audio, uint32_t frames,
                                     mrt_stream_timing_v1 *, mrt_error_v1 *);
+    /* Added in runtime 0.2.0: check the table's size before calling these.
+       Serialize set_controls with the other stream calls. The next advance uses
+       the new controls. The seed and role stay as created. */
+    void (MRT_CALL *controls_init)(mrt_stream_controls_v1 *);
+    mrt_status_v1 (MRT_CALL *set_controls)(mrt_stream *, const mrt_stream_controls_v1 *, mrt_error_v1 *);
 } mrt_stream_api_v1;
 
 MRT_API const mrt_stream_api_v1 *MRT_CALL mrt_get_stream_api(uint32_t abi_version);

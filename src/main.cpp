@@ -22,6 +22,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -75,6 +76,7 @@ void usage(std::ostream & out) {
         << "  --live-style FILE   Stream mode: revision and weighted text prompts, reloaded in the background\n"
         << "  --no-style-mapper    Keep the raw text embedding for style quantization\n"
 #endif
+        << "  --guidance S,A,R     WAV mode: style, audio and role guidance (default 1.4,0.6,3.6)\n"
         << "  --raw-timing         WAV mode: retain the model's 320 ms advance\n";
 }
 
@@ -101,6 +103,7 @@ struct Options : mrt::Sampling {
     bool pace = false;
     bool stream_timing = false;
     bool style_mapper = true;
+    mrt::Guidance guidance;
 };
 
 Options options(int argc, char ** argv, int first, bool wav, bool stream) {
@@ -136,6 +139,16 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         else if (flag == "--temperature") result.temperature = number<float>(value);
         else if (flag == "--top-k") result.top_k = number<int>(value);
         else if (flag == "--seed") result.seed = number<uint32_t>(value);
+        else if (wav && flag == "--guidance") {
+            std::istringstream strengths(value);
+            float style = 0, audio = 0, role = 0;
+            char comma1 = 0, comma2 = 0;
+            if (!(strengths >> style >> comma1 >> audio >> comma2 >> role) || comma1 != ',' || comma2 != ',' ||
+                !(strengths >> std::ws).eof()) {
+                throw std::runtime_error("--guidance takes STYLE,AUDIO,ROLE, such as 1.4,0.6,3.6");
+            }
+            result.guidance = mrt::guidance_bins(style, audio, role);
+        }
         else if (stream && flag == "--stream-lead") result.stream_lead = number<size_t>(value);
         else if (!wav && flag == "--force-tokens") result.forced_path = value;
         else if (!wav && flag == "--logits") result.logits_path = value;
@@ -487,13 +500,7 @@ private:
 };
 
 mrt::Conditioning wav_conditioning(const Options & args, const mrt::StyleTokens & style) {
-    mrt::Conditioning condition{};
-    std::copy(style.begin(), style.end(), condition.begin());
-    constexpr int control = mrt::style_levels + mrt::audio_levels;
-    condition[control] = args.role;
-    condition[control + 1] = 12;
-    condition[control + 2] = 6;
-    condition[control + 3] = 23;
+    const auto condition = mrt::accompaniment_condition(args.role, style, args.guidance);
     check_condition(condition, 1);
     return condition;
 }
@@ -656,9 +663,10 @@ void run_stream(const char * model_path, const char * codec_path, const char * i
     mrt::default_codec_precision(args.backend);
     StyleControl style(args);
     const mrt::OfflineRender settings{model_path, codec_path, args.backend, args.threads, args};
-    AccompanimentStream stream(settings, wav_conditioning(args, style.tokens()), [&] {
+    wav_conditioning(args, style.tokens());  // Checks the role and style codes.
+    AccompanimentStream stream(settings, args.role, [&] {
         style.refresh();
-        return style.tokens();
+        return mrt::StreamControls{style.tokens(), args.guidance, args.temperature, args.top_k};
     });
     if (pipe) {
         stream_pipe(stream, args.stream_lead, args.stream_timing);

@@ -46,6 +46,8 @@ Under **File > Preferences**, choose ASIO, your interface, and 48 kHz. For a gui
 
 Use **+** and **x** to add or remove up to four style rows. Click a field and press Enter to submit text, or use its dice to cycle through instrument, mood, and genre suggestions. Drag the weight sliders to morph between styles during a take. Weights are relative, so a single prompt is active at any positive setting. Empty rows and zero weights are skipped. Prompt edits apply in the background while the Spark keeps streaming. Run the server from this revision to use the new controls.
 
+The **sound** sliders set MRT3's style, audio and role guidance, its temperature and its top-k, and they change the accompaniment while it plays. Hosts can automate them. **Defaults** returns them to MRT3's recommended values. They need a Darius server from release 0.2.0 or later.
+
 **Dry** adjusts local guitar monitoring. Leave it at zero when using the interface's direct monitor. Start with **Extra delay** at 0 ms and try 40 ms if the missed output counter rises. With a session running, **Record** and **Finish take** save a time-aligned stereo WAV in `Music/MRTIPlug2Demo`. The monitor levels and extra delay affect listening independently of the recording mix. The app reconnects to the Spark after a stream interruption. The same take keeps recording your input, with gaps in the accompaniment until it returns.
 
 The audio callback exchanges timed PCM blocks with a worker. `build-jam/Release/mrt-jam-probe.exe` exercises the same queues with synthetic audio and runs without an audio device.

@@ -14,6 +14,7 @@ public:
   LocalStream(const StartOptions& options, const LivePrompts& prompts);
   ~LocalStream();
   void setStyles(LivePrompts prompts);
+  void setControls(const SoundControls& controls);
   std::optional<std::string> applyStyles();
   StereoPacket reply();
   void advance(const StereoPacket& input, mrt_stream_timing_v1* timing);

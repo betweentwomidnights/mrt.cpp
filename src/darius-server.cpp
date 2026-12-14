@@ -108,6 +108,42 @@ int role(yyjson_val *root) {
     return static_cast<int>(found - roles.begin());
 }
 
+// Sampling and guidance a client may set at the start of a render or stream,
+// and change during a stream. Absent keys keep their current values.
+struct Tuning {
+    float temperature = 1;
+    uint32_t top_k = 30;
+    float style_guidance = 1.4f;
+    float audio_guidance = 0.6f;
+    float role_guidance = 3.6f;
+
+    Tuning updated(yyjson_val *root) const {
+        Tuning next = *this;
+        auto read = [&](const char *key, float &value) {
+            if (auto *item = yyjson_obj_get(root, key)) value = static_cast<float>(number(item));
+        };
+        read("temperature", next.temperature);
+        read("styleGuidance", next.style_guidance);
+        read("audioGuidance", next.audio_guidance);
+        read("roleGuidance", next.role_guidance);
+        next.top_k = bounded_int(root, "topK", top_k, mrt::codebook_size);
+        if (next.temperature < 0 || next.temperature > 10) throw std::invalid_argument("temperature must be between 0 and 10");
+        if (next.top_k < 1) throw std::invalid_argument("invalid topK");
+        next.guidance();
+        return next;
+    }
+
+    mrt::Guidance guidance() const { return mrt::guidance_bins(style_guidance, audio_guidance, role_guidance); }
+
+    mrt::StreamControls controls(const mrt::StyleTokens &style) const {
+        return {style, guidance(), temperature, static_cast<int>(top_k)};
+    }
+};
+
+uint32_t seed(yyjson_val *root) {
+    return bounded_int(root, "seed", 0, std::numeric_limits<uint32_t>::max());
+}
+
 std::string write_json(yyjson_mut_doc *doc) {
     std::unique_ptr<char, decltype(&std::free)> text(yyjson_mut_write(doc, 0, nullptr), std::free);
     if (!text) throw std::runtime_error("could not create JSON response");
@@ -157,7 +193,8 @@ bool local_origin(const httplib::Request &request) {
 
 class StyleWorker {
 public:
-    StyleWorker(const std::string & directory, const Styles & initial) : directory_(directory) {
+    StyleWorker(const std::string & directory, const Styles & initial, uint32_t seed)
+        : directory_(directory), seed_(seed) {
         tokens_ = encode(initial);
         worker_ = std::thread([this] { work(); });
     }
@@ -194,7 +231,7 @@ private:
             auto found = cache_.find(text);
             if (found == cache_.end()) {
                 if (cache_.size() >= 32) cache_.clear();
-                found = cache_.emplace(text, model_->embed_text(text, 0)).first;
+                found = cache_.emplace(text, model_->embed_text(text, seed_)).first;
             }
             embeddings.push_back(found->second);
             weights.push_back(value);
@@ -226,6 +263,7 @@ private:
     }
 
     std::string directory_;
+    uint32_t seed_;
     std::unique_ptr<mrt::MusicCoCa> model_;
     std::unordered_map<std::string, mrt::StyleEmbedding> cache_;
     mutable std::mutex mutex_;
@@ -332,7 +370,7 @@ private:
 };
 
 void exchange_live(httplib::ws::WebSocket &socket, mrt::EarlyStream &stream, StyleWorker &style,
-                   Styles &styles, bool live, bool timed) {
+                   Styles &styles, Tuning &tuning, bool live, bool timed) {
     LiveMessages messages(socket, timed);
     mrt::StreamTiming previous{};
     uint32_t next = 0;
@@ -342,7 +380,14 @@ void exchange_live(httplib::ws::WebSocket &socket, mrt::EarlyStream &stream, Sty
                 const auto change = parse(message.body);
                 auto *value = yyjson_doc_get_root(change.get());
                 const auto type = string(yyjson_obj_get(value, "type"));
-                if (live && type == "style") {
+                if (type == "controls") {
+                    // Keep playing through a bad value, as with a style that fails to encode.
+                    try {
+                        tuning = tuning.updated(value);
+                    } catch (const std::invalid_argument &error) {
+                        std::cerr << "Ignoring live controls: " << error.what() << '\n';
+                    }
+                } else if (live && type == "style") {
                     style.submit(live_styles(yyjson_obj_get(value, "styles")));
                 } else if (!live && styles.size() == 2 && type == "mix") {
                     styles[1].second = weight(yyjson_obj_get(value, "value"));
@@ -394,23 +439,21 @@ void run_live(httplib::ws::WebSocket & socket, const Paths &paths) {
     auto styles = live ? live_styles(yyjson_obj_get(root, "styles")) : legacy_styles(root);
     const auto lead = yyjson_is_true(yyjson_obj_get(root, "earlyOutput")) ? mrt::max_stream_lead : 0;
     const bool timed = yyjson_is_true(yyjson_obj_get(root, "timing"));
+    auto tuning = Tuning{}.updated(root);
+    mrt::OfflineRender settings{paths.model, paths.codec, paths.backend};
+    settings.sampling.seed = seed(root);
+    const auto target = role(root);
     if (!socket.send(std::string("{\"type\":\"loading\"}"))) return;
 
-    StyleWorker style(paths.musiccoca, styles);
-    mrt::Conditioning condition{};
-    constexpr auto role_pos = mrt::style_levels + mrt::audio_levels;
-    condition[role_pos] = role(root);
-    condition[role_pos + 1] = 12;
-    condition[role_pos + 2] = 6;
-    condition[role_pos + 3] = 23;
+    StyleWorker style(paths.musiccoca, styles, settings.sampling.seed);
     mrt::default_codec_precision(paths.backend);
-    mrt::AccompanimentStream engine({paths.model, paths.codec, paths.backend}, condition, [&] { return style.tokens(); });
+    mrt::AccompanimentStream engine(settings, target, [&] { return tuning.controls(style.tokens()); });
     mrt::EarlyStream stream(engine, lead);
     stream.warm_up();
     if (!socket.send("{\"type\":\"ready\",\"outputLead\":" + std::to_string(lead) +
-                     ",\"liveStyles\":" + (live ? "true" : "false") + ",\"timing\":" +
+                     ",\"liveStyles\":" + (live ? "true" : "false") + ",\"controls\":true,\"timing\":" +
                      (timed ? "true}" : "false}"))) return;
-    exchange_live(socket, stream, style, styles, live, timed);
+    exchange_live(socket, stream, style, styles, tuning, live, timed);
 }
 
 // What /health reports while an offline render runs, so a client waiting on
@@ -476,6 +519,13 @@ public:
         options.audio = audio.data();
         options.input_frames = audio.size() / 2;
         options.role = role(root);
+        options.seed = seed(root);
+        const auto tuning = Tuning{}.updated(root);
+        options.temperature = tuning.temperature;
+        options.top_k = tuning.top_k;
+        options.style_guidance = tuning.style_guidance;
+        options.audio_guidance = tuning.audio_guidance;
+        options.role_guidance = tuning.role_guidance;
         if (auto *prime = yyjson_obj_get(root, "priming")) {
             if (!yyjson_is_obj(prime)) throw std::invalid_argument("invalid priming settings");
             options.prime_bars = bounded_int(prime, "bars", 0, 32);
@@ -501,6 +551,7 @@ public:
         if (status != MRT_OK) throw std::runtime_error(error.message);
         std::unique_ptr<mrt_render_result_v1, decltype(api_->render_result_free)> release(&result, api_->render_result_free);
         response.set_header("X-MRT-Primed-Frames", std::to_string(result.primed_frames));
+        response.set_header("X-MRT-Seed", std::to_string(options.seed));
         response.set_content(mrt::encode_wav_48k(result.audio, result.frames * result.channels), "audio/wav");
     }
 
