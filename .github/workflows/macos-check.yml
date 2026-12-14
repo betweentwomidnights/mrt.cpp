@@ -7,6 +7,13 @@ name: Darius macOS build
 # by hand; see docs/DISTRIBUTION.md.
 on:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: where the package builds; self-hosted is the maintainer's Mac, for when no hosted macOS runner is free
+        required: false
+        type: choice
+        options: [hosted, self-hosted]
+        default: hosted
   pull_request:
 
 permissions:
@@ -15,20 +22,27 @@ permissions:
 jobs:
   package:
     name: macos-arm64 Metal
-    runs-on: macos-15
-    timeout-minutes: 90
+    # Hosted macOS arm64 runners are often unavailable. A dispatch with
+    # macos_runner=self-hosted builds on the maintainer's M4 instead, as sa3.cpp's
+    # release does. Only a dispatch can choose it: anything a pull request starts
+    # has no inputs and runs hosted.
+    runs-on: ${{ inputs.macos_runner == 'self-hosted' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'macos-15' }}
+    timeout-minutes: ${{ inputs.macos_runner == 'self-hosted' && 180 || 90 }}
     env:
+      SELF_HOSTED: ${{ inputs.macos_runner == 'self-hosted' }}
       # Whether the Developer ID and notary secrets exist, without exposing them to every step.
       HAVE_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.APPLE_NOTARY_KEY_P8 != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      # A self-hosted Mac uses its own python3 and Ninja.
       - uses: actions/setup-python@v5
+        if: env.SELF_HOSTED != 'true'
         with:
           python-version: '3.12'
       - name: Install build tools
-        run: brew install ninja
+        run: command -v ninja || brew install ninja
 
       # The Developer ID identity goes into a throwaway keychain that only codesign may
       # use, and the keychain and key files are deleted when the job ends.
@@ -50,7 +64,10 @@ jobs:
           security unlock-keychain -p "$password" "$keychain"
           security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # The search list as it was, for the cleanup step to restore: on a
+          # self-hosted Mac it is the maintainer's own.
+          security list-keychains -d user | tr -d '"' | sed 's/^ *//' > "$RUNNER_TEMP/keychains-before"
+          security list-keychains -d user -s "$keychain" $(cat "$RUNNER_TEMP/keychains-before")
           rm -f "$RUNNER_TEMP/cert.p12"
 
           identity="$(security find-identity -v -p codesigning "$keychain" | grep "Developer ID Application" | grep "($APPLE_TEAM_ID)" | head -1 | awk '{print $2}')"
@@ -66,8 +83,11 @@ jobs:
 
       - name: Build, stage, and verify the package
         # Hosted runners are virtual machines, so Metal may not be usable there.
+        # A self-hosted Mac has a real GPU, so its package must find Metal.
         run: |
-          args=(--build-dir "$RUNNER_TEMP/mrt-build" --output-dir dist-macos --allow-no-metal)
+          rm -rf dist-macos
+          args=(--build-dir "$RUNNER_TEMP/mrt-build" --output-dir dist-macos)
+          [ "$SELF_HOSTED" = true ] || args+=(--allow-no-metal)
           [ "$HAVE_SIGNING" = true ] && args+=(--require-signing)
           python3 ci/package-macos.py "${args[@]}"
           (cd dist-macos && shasum -a 256 -c SHA256SUMS-macos)
@@ -76,8 +96,11 @@ jobs:
       - name: Remove the signing keychain
         if: always() && env.SIGNING_KEYCHAIN != ''
         run: |
+          if [ -s "$RUNNER_TEMP/keychains-before" ]; then
+            security list-keychains -d user -s $(cat "$RUNNER_TEMP/keychains-before") || true
+          fi
           security delete-keychain "$SIGNING_KEYCHAIN" || true
-          rm -f "$RUNNER_TEMP/notary.p8"
+          rm -f "$RUNNER_TEMP/keychains-before" "$RUNNER_TEMP/notary.p8"
 
       - uses: actions/upload-artifact@v4
         with:
