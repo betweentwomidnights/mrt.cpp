@@ -1,8 +1,23 @@
 #include "SparkStream.h"
 #include "LocalStream.h"
+#include "Platform.h"
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <winhttp.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -15,6 +30,7 @@ using namespace std::chrono_literals;
 
 namespace mrtjam {
 namespace {
+#if defined(_WIN32)
 struct HttpHandle {
   HINTERNET value = nullptr;
   ~HttpHandle() { if (value) WinHttpCloseHandle(value); }
@@ -85,6 +101,203 @@ public:
 private:
   HttpHandle session_, connection_, socket_;
 };
+#else
+[[noreturn]] void fail(const char* context, int code) {
+  throw std::runtime_error(std::string(context) + " (" + std::to_string(code) + ")");
+}
+
+// The /stream WebSocket over loopback: one RFC 6455 client connection, with
+// the WinHTTP client's timeouts. The sender thread sends while the receiving
+// thread reads, so frames are written under a lock.
+class Socket {
+public:
+  explicit Socket(uint16_t port) {
+    fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd_ < 0) fail("Open loopback connection", errno);
+#if defined(SO_NOSIGPIPE)
+    const int one = 1;
+    setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    const int noDelay = 1;
+    setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
+    timeout(SO_SNDTIMEO, 3);
+    timeout(SO_RCVTIMEO, 3);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+      const int code = errno;
+      ::close(fd_);
+      fail("Reach the MRT server", code);
+    }
+    try {
+      handshake(port);
+    } catch (...) {
+      ::close(fd_);
+      throw;
+    }
+    timeout(SO_RCVTIMEO, 10);
+  }
+
+  ~Socket() { ::close(fd_); }
+  Socket(const Socket&) = delete;
+  Socket& operator=(const Socket&) = delete;
+
+  void shutdown() {
+    try {
+      uint8_t status[2]{0x03, 0xE8};
+      frame(0x8, status, sizeof(status));
+    } catch (...) {
+    }
+  }
+
+  void send(void* data, size_t bytes, bool text) {
+    frame(text ? 0x1 : 0x2, static_cast<const uint8_t*>(data), bytes);
+  }
+
+  size_t receive(void* buffer, size_t capacity, bool text) {
+    size_t used = 0;
+    int type = 0;
+    for (;;) {
+      uint8_t head[2];
+      read(head, 2);
+      const bool final = head[0] & 0x80;
+      const int opcode = head[0] & 0x0F;
+      uint64_t length = head[1] & 0x7F;
+      if (length == 126) {
+        uint8_t extended[2];
+        read(extended, 2);
+        length = (uint64_t(extended[0]) << 8) | extended[1];
+      } else if (length == 127) {
+        uint8_t extended[8];
+        read(extended, 8);
+        length = 0;
+        for (const auto byte : extended) length = (length << 8) | byte;
+      }
+      uint8_t mask[4]{};
+      const bool masked = head[1] & 0x80;
+      if (masked) read(mask, 4);
+      if (opcode >= 0x8) {
+        // Control frames carry at most 125 bytes and may arrive between fragments.
+        if (length > 125) break;
+        uint8_t payload[125];
+        read(payload, static_cast<size_t>(length));
+        if (masked) for (size_t i = 0; i < length; ++i) payload[i] ^= mask[i % 4];
+        if (opcode == 0x8) break;
+        if (opcode == 0x9) frame(0xA, payload, static_cast<size_t>(length));
+        continue;
+      }
+      if (opcode != 0) type = opcode;
+      if (!type || length > capacity - used) break;
+      auto* target = static_cast<uint8_t*>(buffer) + used;
+      read(target, static_cast<size_t>(length));
+      if (masked) for (size_t i = 0; i < length; ++i) target[i] ^= mask[i % 4];
+      used += static_cast<size_t>(length);
+      if (!final) continue;
+      if (!text && type == 0x1)
+        throw std::runtime_error("MRT server: " + std::string(static_cast<const char*>(buffer), used));
+      if (type == (text ? 0x1 : 0x2)) return used;
+      break;
+    }
+    throw std::runtime_error("MRT server disconnected or returned an invalid message");
+  }
+
+private:
+  void timeout(int option, int seconds) {
+    timeval value{seconds, 0};
+    setsockopt(fd_, SOL_SOCKET, option, &value, sizeof(value));
+  }
+
+  void write(const uint8_t* data, size_t bytes) {
+    while (bytes) {
+#if defined(MSG_NOSIGNAL)
+      const auto sent = ::send(fd_, data, bytes, MSG_NOSIGNAL);
+#else
+      const auto sent = ::send(fd_, data, bytes, 0);
+#endif
+      if (sent < 0 && errno == EINTR) continue;
+      if (sent <= 0) fail("Send audio to MRT server", errno);
+      data += sent;
+      bytes -= static_cast<size_t>(sent);
+    }
+  }
+
+  void read(uint8_t* data, size_t bytes) {
+    while (bytes) {
+      if (pending_ < buffered_.size()) {
+        const auto take = std::min(bytes, buffered_.size() - pending_);
+        std::memcpy(data, buffered_.data() + pending_, take);
+        pending_ += take;
+        data += take;
+        bytes -= take;
+        continue;
+      }
+      const auto got = ::recv(fd_, data, bytes, 0);
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) fail("Receive from MRT server", got == 0 ? 0 : errno);
+      data += got;
+      bytes -= static_cast<size_t>(got);
+    }
+  }
+
+  void frame(int opcode, const uint8_t* payload, size_t bytes) {
+    std::lock_guard<std::mutex> lock(sendMutex_);
+    std::string head;
+    head += static_cast<char>(0x80 | opcode);
+    if (bytes < 126) head += static_cast<char>(0x80 | bytes);
+    else if (bytes <= 0xFFFF) {
+      head += static_cast<char>(0x80 | 126);
+      head += static_cast<char>(bytes >> 8);
+      head += static_cast<char>(bytes & 0xFF);
+    } else {
+      head += static_cast<char>(0x80 | 127);
+      for (int shift = 56; shift >= 0; shift -= 8) head += static_cast<char>((uint64_t(bytes) >> shift) & 0xFF);
+    }
+    uint8_t mask[4];
+    for (auto& byte : mask) byte = static_cast<uint8_t>(random_());
+    head.append(reinterpret_cast<const char*>(mask), 4);
+    masked_.resize(bytes);
+    for (size_t i = 0; i < bytes; ++i) masked_[i] = payload[i] ^ mask[i % 4];
+    write(reinterpret_cast<const uint8_t*>(head.data()), head.size());
+    write(masked_.data(), masked_.size());
+  }
+
+  void handshake(uint16_t port) {
+    constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string key;
+    for (int i = 0; i < 21; ++i) key += alphabet[random_() % 64];
+    key += "A==";
+    const auto host = "127.0.0.1:" + std::to_string(port);
+    const auto request = "GET /stream HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                         "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\nOrigin: http://" + host +
+                         "\r\nUser-Agent: MRTIPlug2Demo\r\n\r\n";
+    write(reinterpret_cast<const uint8_t*>(request.data()), request.size());
+    std::string reply;
+    char chunk[1024];
+    size_t end = std::string::npos;
+    while ((end = reply.find("\r\n\r\n")) == std::string::npos) {
+      if (reply.size() > 16384) throw std::runtime_error("MRT server sent an invalid upgrade reply");
+      const auto got = ::recv(fd_, chunk, sizeof(chunk), 0);
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) fail("Reach the MRT server", got == 0 ? 0 : errno);
+      reply.append(chunk, static_cast<size_t>(got));
+    }
+    int status = 0;
+    if (std::sscanf(reply.c_str(), "HTTP/1.%*d %d", &status) != 1) fail("Read MRT server HTTP status", 0);
+    if (status != 101) fail("MRT server rejected the upgrade", status);
+    buffered_.assign(reply.begin() + static_cast<std::ptrdiff_t>(end + 4), reply.end());
+    pending_ = 0;
+  }
+
+  int fd_ = -1;
+  std::mutex sendMutex_;
+  std::vector<uint8_t> masked_;
+  std::vector<uint8_t> buffered_;
+  size_t pending_ = 0;
+  std::minstd_rand random_{std::random_device{}()};
+};
+#endif
 
 struct WireBlock {
   uint32_t sequence;
@@ -184,13 +397,12 @@ Session warmUp(Socket& socket, StartOptions options, const std::string& styles) 
 }
 
 uint16_t configuredLoopbackPort() {
-  char value[6];
-  const auto length = GetEnvironmentVariableA("MRT_JAM_PORT", value, sizeof(value));
-  if (!length) return defaultLoopbackPort;
-  if (length >= sizeof(value)) return 0;
+  const auto value = environmentText("MRT_JAM_PORT");
+  if (value.empty()) return defaultLoopbackPort;
+  if (value.size() > 5) return 0;
   uint16_t port = 0;
-  const auto end = value + length;
-  const auto parsed = std::from_chars(value, end, port);
+  const auto end = value.data() + value.size();
+  const auto parsed = std::from_chars(value.data(), end, port);
   return parsed.ec == std::errc{} && parsed.ptr == end ? port : 0;
 }
 
@@ -278,6 +490,11 @@ std::string SparkStream::message() const {
   return message_;
 }
 
+std::string SparkStream::device() const {
+  std::lock_guard<std::mutex> lock(messageMutex_);
+  return device_;
+}
+
 uint32_t SparkStream::beginSession(uint32_t lead) {
   const auto epoch = ++nextEpoch_;
   Block stale;
@@ -299,6 +516,10 @@ void SparkStream::runLocal(const StartOptions& options, std::ofstream& trace) {
     auto startOptions = options;
     startOptions.controls = controls(sentControls);
     LocalStream engine(startOptions, options.liveStyles ? styles(sentStyle) : LivePrompts{});
+    {
+      std::lock_guard<std::mutex> lock(messageMutex_);
+      device_ = engine.device();
+    }
     constexpr auto lead = MRT_STREAM_LEAD_V1;
     const auto epoch = beginSession(lead);
     uint32_t sequence = 0;
@@ -359,6 +580,7 @@ void SparkStream::run(StartOptions options) {
   {
     std::lock_guard<std::mutex> lock(messageMutex_);
     message_.clear();
+    device_.clear();
   }
   std::ofstream trace;
   const bool timed = !options.traceCsv.empty();

@@ -2,9 +2,11 @@
 #include "IPlug_include_in_plug_src.h"
 #include "IControls.h"
 #include "GaryControls.h"
+#include "Platform.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +18,8 @@ using namespace igraphics;
 using namespace mrtjam;
 
 namespace {
-enum Tags { kStatus = 1, kTransport, kRecord, kMeter, kRoleControl, kAddStyle, kStyleHelp, kFooter, kSound,
+enum Tags { kStatus = 1, kTransport, kRecord, kMeter, kRoleControl, kAddStyle, kStyleHelp, kFooter,
+            kModelStatus, kModelProgress, kDownload, kQuantControl, kDeviceControl, kSound,
             kRows = kSound + (kTopK - kStyleGuidance + 1) };
 enum RowControl { kPromptField, kWeightSlider, kDice, kRemoveStyle, kRowControls };
 using Text = ITextControl;
@@ -27,11 +30,18 @@ constexpr bool hostedPlugin = true;
 #else
 constexpr bool hostedPlugin = false;
 #endif
+#if defined(MRT_JAM_EMBEDDED)
+constexpr bool embedded = true;
+#else
+constexpr bool embedded = false;
+#endif
 constexpr int stateVersion = 1;
 
 // Layout, in points. The window grows by one row pitch for each style prompt.
+// The embedded app adds a strip for its models and device under the status.
 constexpr float left = 24, right = PLUG_WIDTH - 24, gutter = 12;
-constexpr float stylesTop = 411, rowsTop = 450, rowPitch = 40, rowHeight = 30;
+constexpr float strip = embedded ? 62 : 0;
+constexpr float stylesTop = 411 + strip, rowsTop = 450 + strip, rowPitch = 40, rowHeight = 30;
 
 int rowTag(int row, RowControl control) { return kRows + row * kRowControls + control; }
 
@@ -50,14 +60,37 @@ template <class Control> Control* at(const IRECT& bounds, Control* control) {
 float windowHeight(int visibleRows) { return rowsTop + rowPitch * visibleRows + 30; }
 
 std::filesystem::path tracePath() {
-  size_t length = 0;
-  if (_wgetenv_s(&length, nullptr, 0, L"MRT_JAM_TRACE_DIR") || length <= 1) return {};
-  std::wstring directory(length, L'\0');
-  if (_wgetenv_s(&length, directory.data(), directory.size(), L"MRT_JAM_TRACE_DIR")) return {};
-  directory.resize(length - 1);
+  const auto directory = environmentPath("MRT_JAM_TRACE_DIR");
+  if (directory.empty()) return {};
   const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
-  return std::filesystem::path(directory) / (L"mrt-timing-" + std::to_wstring(stamp) + L".csv");
+  return directory / ("mrt-timing-" + std::to_string(stamp) + ".csv");
 }
+
+std::filesystem::path takesDirectory() {
+  try {
+    return musicDirectory() / PLUG_NAME;
+  } catch (const std::exception&) {
+    return {};
+  }
+}
+
+// A thin red bar for download progress.
+class ProgressBar : public IControl {
+public:
+  ProgressBar() : IControl(IRECT()) { SetIgnoreMouse(true); }
+  void SetProgress(float progress) {
+    if (std::abs(progress - progress_) < .001f) return;
+    progress_ = progress;
+    SetDirty(false);
+  }
+  void Draw(IGraphics& g) override {
+    const IRECT bar(mRECT.L, mRECT.MH() - 2.f, mRECT.R, mRECT.MH() + 2.f);
+    g.FillRoundRect(gary::FrameSoft(), bar, 2.f);
+    if (progress_ > 0) g.FillRoundRect(gary::Red(), IRECT(bar.L, bar.T, bar.L + bar.W() * progress_, bar.B), 2.f);
+  }
+private:
+  float progress_ = 0.f;
+};
 
 class PromptField : public IEditableTextControl {
 public:
@@ -115,6 +148,21 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
   GetParam(kRoleGuidance)->InitDouble("Role guidance", 3.6, -1., 4., .2, "", IParam::kFlagStepped);
   GetParam(kTemperature)->InitDouble("Temperature", 1., 0., 2., .05);
   GetParam(kTopK)->InitDouble("Top-k", 30., 1., 1024., 1., "", IParam::kFlagStepped, "", IParam::ShapePowCurve(3.));
+#if defined(MRT_JAM_EMBEDDED)
+  GetParam(kQuant)->InitEnum("Model", 0, {"Q4_K_M", "Q8_0"});
+#if defined(__APPLE__)
+  GetParam(kDevice)->InitEnum("Device", 0, {"Metal", "CPU"});
+#else
+  // Auto tries CUDA, then Vulkan.
+  GetParam(kDevice)->InitEnum("Device", 0, {"Auto", "CUDA", "Vulkan", "CPU"});
+#endif
+  try {
+    models_ = modelsDirectory(PLUG_NAME);
+  } catch (const std::exception& error) {
+    modelMessage_ = error.what();
+  }
+  refreshModels();
+#endif
 
   mMakeGraphicsFunc = [this] { return MakeGraphics(*this, PLUG_WIDTH, PLUG_HEIGHT, PLUG_FPS, GetScaleForScreen(PLUG_WIDTH, PLUG_HEIGHT)); };
   mLayoutFunc = [this](IGraphics* g) {
@@ -122,22 +170,47 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
     g->LoadFont(font, ROBOTO_FN);
     g->AttachPanelBackground(Background());
     g->EnableMouseOver(true);
-    g->AttachControl(new Text(IRECT(left, 14, right, 44), "MRTIPlug2Demo", Label(22.f, COLOR_WHITE)));
+    g->AttachControl(new Text(IRECT(left, 14, right, 44), PLUG_NAME, Label(22.f, COLOR_WHITE)));
     g->AttachControl(new Text(IRECT(left, 14, right, 44), "MRT3", Label(12.f, Red(), EAlign::Far)));
     g->AttachControl(new Text(IRECT(left, 46, right, 66), "", Label(13.f, COLOR_WHITE)), kStatus);
     g->AttachControl(new Text(IRECT(left, 66, right, 84), "", Label()), kMeter);
     g->AttachControl(new IPanelControl(IRECT(left, 91, right, 92), FrameSoft()));
 
-    const float choiceTop = 102, choiceBottom = 148;
+#if defined(MRT_JAM_EMBEDDED)
+    // Models and device. The first download takes a while, so the strip says
+    // where it stands and the button cancels it.
+    g->AttachControl(at(column(100, 146, 3, 0), new Choice(kDevice, "device")), kDeviceControl)
+        ->SetTooltip(
+#if defined(__APPLE__)
+            "Metal runs on the GPU. CPU is far too slow to play live, but shows the app works.");
+#else
+            "Auto tries CUDA, then Vulkan. CPU is far too slow to play live, but shows the app works.");
+#endif
+    const IRECT modelArea(column(100, 146, 3, 1).L, 100, right, 146);
+    g->AttachControl(new Text(IRECT(modelArea.L, 100, right, 116), "", Label(11.f, COLOR_WHITE)), kModelStatus)
+        ->SetTooltip(("Models are stored in " + utf8(models_)).c_str());
+    g->AttachControl(new ProgressBar(), kModelProgress)->SetTargetAndDrawRECTs(column(122, 146, 3, 1));
+    g->AttachControl(at(column(118, 146, 3, 2), new Button([this](IControl*) {
+      if (downloader_.busy()) downloader_.cancel();
+      else if (missing_ > 0 && !models_.empty() && downloader_.start(models_, quant())) modelMessage_.clear();
+    }, "download", Button::Icon::none, 13.f)), kDownload);
+    g->AttachControl(new IPanelControl(IRECT(left, 153, right, 154), FrameSoft()));
+#endif
+    const float choiceTop = 102 + strip, choiceBottom = 148 + strip;
+#if defined(MRT_JAM_EMBEDDED)
+    g->AttachControl(at(column(choiceTop, choiceBottom, 4, 0), new Choice(kQuant, "model")), kQuantControl)
+        ->SetTooltip("Q4_K_M is faster. Q8_0 is a little closer to the original and a larger download.");
+#else
     if (localRuntime_.empty())
       g->AttachControl(at(column(choiceTop, choiceBottom, 4, 0), new Choice(kModel, "checkpoint")));
     else
       g->AttachControl(new Text(column(choiceTop + 18, choiceBottom, 4, 0), "mrt3 base", Label(12.f, COLOR_WHITE)));
+#endif
     g->AttachControl(at(column(choiceTop, choiceBottom, 4, 1), new Choice(kGuitarInput, hostedPlugin ? "channels" : "guitar input")));
     g->AttachControl(at(column(choiceTop, choiceBottom, 4, 2), new Choice(kRole, "role")), kRoleControl);
     g->AttachControl(at(column(choiceTop, choiceBottom, 4, 3), new Choice(kDelay, "extra delay")));
 
-    const float levelTop = 160, levelBottom = 204;
+    const float levelTop = 160 + strip, levelBottom = 204 + strip;
     if (hostedPlugin)
       g->AttachControl(at(column(levelTop, levelBottom, 3, 0), new Choice(kSource, "MRT3 hears")))
           ->SetTooltip("This track, or the track you pick as this plug-in's sidechain input");
@@ -147,12 +220,15 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
         ->SetTooltip("Raise a quiet source until the input meter peaks near 100%");
     g->AttachControl(at(column(levelTop, levelBottom, 3, 2), new Slider(kWet, "accompaniment")));
 
-    g->AttachControl(at(column(216, 254, 2, 0), new Button([this](IControl*) {
+    g->AttachControl(at(column(216 + strip, 254 + strip, 2, 0), new Button([this](IControl*) {
       const auto state = stream_.phase();
       if (state == Phase::live || state == Phase::connecting || state == Phase::reconnecting) {
         recorder_.finish();
         stream_.stop();
       } else if (rateOkay_ && (loopbackPort_ || !localRuntime_.empty())) {
+#if defined(MRT_JAM_EMBEDDED)
+        if (missing_ > 0 || downloader_.busy()) return;
+#endif
         publishStyles();
         StartOptions options;
         options.port = loopbackPort_;
@@ -162,17 +238,25 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
         options.controls = soundControls();
         options.traceCsv = tracePath();
         options.localRuntime = localRuntime_;
+#if defined(MRT_JAM_EMBEDDED)
+        options.modelFile = transformerPath(models_, quant());
+        options.codecFile = codecPath(models_);
+        options.musiccocaDirectory = musiccocaPath(models_);
+        options.backend = GetParam(kDevice)->GetDisplayText(GetParam(kDevice)->Int());
+        std::transform(options.backend.begin(), options.backend.end(), options.backend.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+#endif
         if (stream_.start(options)) missed_ = 0;
       }
     }, "start", Button::Icon::none, 15.f)), kTransport);
-    g->AttachControl(at(column(216, 254, 2, 1), new Button([this](IControl*) {
+    g->AttachControl(at(column(216 + strip, 254 + strip, 2, 1), new Button([this](IControl*) {
       if (recorder_.phase() == TakePhase::recording) recorder_.finish();
-      else if (stream_.phase() == Phase::live) recorder_.start();
+      else if (stream_.phase() == Phase::live) recorder_.start(takesDirectory());
     }, "record", Button::Icon::none, 15.f)), kRecord);
 
-    g->AttachControl(new IPanelControl(IRECT(left, 265, right, 266), FrameSoft()));
-    g->AttachControl(new Text(IRECT(left, 272, left + 60, 296), "sound", Label(16.f, COLOR_WHITE)));
-    g->AttachControl(new Text(IRECT(left + 62, 272, right, 296), "changes apply while you play. double-click a slider to reset it.", Label()));
+    g->AttachControl(new IPanelControl(IRECT(left, 265 + strip, right, 266 + strip), FrameSoft()));
+    g->AttachControl(new Text(IRECT(left, 272 + strip, left + 60, 296 + strip), "sound", Label(16.f, COLOR_WHITE)));
+    g->AttachControl(new Text(IRECT(left + 62, 272 + strip, right, 296 + strip), "changes apply while you play. double-click a slider to reset it.", Label()));
     struct SoundSlider { int param; const char* label; const char* tip; };
     static constexpr SoundSlider sound[]{
       {kStyleGuidance, "style guidance", "How firmly MRT3 follows the style prompts"},
@@ -182,10 +266,10 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
       {kTopK, "top-k", "How many candidates MRT3 chooses from at each step"},
     };
     for (int i = 0; i < 5; ++i) {
-      const auto bounds = i < 3 ? column(304, 348, 3, i) : column(356, 400, 3, i - 3);
+      const auto bounds = i < 3 ? column(304 + strip, 348 + strip, 3, i) : column(356 + strip, 400 + strip, 3, i - 3);
       g->AttachControl(at(bounds, new Slider(sound[i].param, sound[i].label)), kSound + i)->SetTooltip(sound[i].tip);
     }
-    g->AttachControl(at(column(356, 400, 3, 2).GetReducedFromTop(18), new Button([g](IControl*) {
+    g->AttachControl(at(column(356 + strip, 400 + strip, 3, 2).GetReducedFromTop(18), new Button([g](IControl*) {
       for (int i = 0; i < 5; ++i) g->GetControlWithTag(kSound + i)->SetValueToDefault();
     }, "defaults", Button::Icon::none, 13.f)))->SetTooltip("Return these to MRT3's recommended values");
 
@@ -217,8 +301,8 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
       }, "x", Button::Icon::none, 13.f), rowTag(row, kRemoveStyle))->SetTooltip("Remove this style from the mix");
     }
     g->AttachControl(new Text(IRECT(), hostedPlugin ?
-        "needs a darius server, such as gary4local's. takes save to Music/MRTIPlug2Demo" :
-        "audio devices in File > Preferences. takes save to Music/MRTIPlug2Demo", Label(11.f, TextFaint())), kFooter);
+        "needs a darius server, such as gary4local's. takes save to Music/" PLUG_NAME :
+        "audio devices in File > Preferences. takes save to Music/" PLUG_NAME, Label(11.f, TextFaint())), kFooter);
     g->EnableTooltips(true);
     updateStyleRows(*g);
   };
@@ -318,19 +402,70 @@ void MRTIPlug2Demo::OnReset() {
   rateOkay_ = std::abs(GetSampleRate() - sampleRate) < 1.;
 }
 
+std::filesystem::path MRTIPlug2Demo::runtimeDirectory() {
+  // MRT_JAM_LOCAL_RUNTIME points either product at a runtime folder, such as
+  // a build tree. The embedded app otherwise uses the runtime it ships with:
+  // runtime\ beside the executable on Windows, Contents/Frameworks on macOS.
+  auto directory = localRuntimeDirectory();
+  if (!directory.empty() || !embedded) return directory;
+  try {
+#if defined(__APPLE__)
+    return moduleDirectory().parent_path() / "Frameworks";
+#else
+    return moduleDirectory() / "runtime";
+#endif
+  } catch (const std::exception&) {
+    return {};
+  }
+}
+
+#if defined(MRT_JAM_EMBEDDED)
+Quant MRTIPlug2Demo::quant() const { return GetParam(kQuant)->Int() == 1 ? Quant::q8 : Quant::q4; }
+
+void MRTIPlug2Demo::refreshModels() {
+  checkedQuant_ = GetParam(kQuant)->Int();
+  try {
+    missing_ = models_.empty() ? 1 : missingBytes(models_, quant());
+  } catch (const std::exception& error) {
+    missing_ = 1;
+    modelMessage_ = error.what();
+  }
+}
+#endif
+
 void MRTIPlug2Demo::OnIdle() {
   stream_.setControls(soundControls());
+#if defined(MRT_JAM_EMBEDDED)
+  bool downloaded = false;
+  std::string outcome;
+  if (downloader_.takeResult(downloaded, outcome)) {
+    modelMessage_ = downloaded ? std::string{} : outcome;
+    refreshModels();
+  }
+  if (GetParam(kQuant)->Int() != checkedQuant_) refreshModels();
+  const bool downloading = downloader_.busy();
+  const bool needModels = missing_ > 0;
+#else
+  constexpr bool downloading = false, needModels = false;
+#endif
   auto* g = GetUI();
   if (!g) return;
   const auto phase = stream_.phase();
   const bool local = !localRuntime_.empty();
   const bool invalidPort = !local && !loopbackPort_;
+  const bool idle = phase == Phase::stopped || phase == Phase::failed;
   std::string status = local ? "local MRT3" : "darius server at " + endpoint_;
+  if (embedded && needModels) status = downloading ? "downloading the models..." : "download the models to start";
+  if (embedded && !needModels) status = "ready to play on this computer";
   const char* button = "start";
   if (!rateOkay_) status = hostedPlugin ? "set the host's sample rate to 48 kHz" : "select 48 kHz in File > Preferences";
   if (offline_) status = "paused while the host renders offline";
   if (phase == Phase::connecting) { status = local ? "warming up local MRT3..." : "connecting to " + endpoint_ + "..."; button = "cancel"; }
-  if (phase == Phase::live) { status = local ? "live on this computer" : "live at " + endpoint_; button = "stop"; }
+  if (phase == Phase::live) {
+    const auto device = stream_.device();
+    status = local ? "live on this computer" + (device.empty() ? std::string{} : " (" + device + ")") : "live at " + endpoint_;
+    button = "stop";
+  }
   if (phase == Phase::reconnecting) { status = "reconnecting to " + endpoint_ + "..."; button = "stop"; }
   if (phase == Phase::closing) status = local ? "stopping..." : "disconnecting...";
   if (invalidPort) status = "set MRT_JAM_PORT to 1-65535 and relaunch";
@@ -352,8 +487,34 @@ void MRTIPlug2Demo::OnIdle() {
   auto* transport = static_cast<gary::Button*>(g->GetControlWithTag(kTransport));
   transport->SetLabel(button);
   transport->SetActive(phase == Phase::live || phase == Phase::reconnecting);
-  transport->SetDisabled(invalidPort || !rateOkay_ || phase == Phase::closing);
-  g->GetControlWithTag(kRoleControl)->SetDisabled(phase != Phase::stopped && phase != Phase::failed);
+  transport->SetDisabled(invalidPort || !rateOkay_ || phase == Phase::closing || (idle && (needModels || downloading)));
+  g->GetControlWithTag(kRoleControl)->SetDisabled(!idle);
+#if defined(MRT_JAM_EMBEDDED)
+  std::string modelStatus = downloader_.status();
+  bool modelError = false;
+  if (!downloading) {
+    modelError = !modelMessage_.empty();
+    modelStatus = modelError ? modelMessage_ :
+                  needModels ? quantName(quant()) + " needs " + humanBytes(missing_) + " from Hugging Face" :
+                  quantName(quant()) + " models ready";
+  }
+  auto* modelText = static_cast<Text*>(g->GetControlWithTag(kModelStatus));
+  modelText->SetStr(modelStatus.c_str());
+  IColor modelColor = modelError ? gary::Red() : needModels ? COLOR_WHITE : gary::Green();
+  if (modelColor != modelText->GetText().mFGColor) {
+    modelText->SetText(modelText->GetText().WithFGColor(modelColor));
+    modelText->SetDirty(false);
+  }
+  static_cast<ProgressBar*>(g->GetControlWithTag(kModelProgress))
+      ->SetProgress(downloading ? downloader_.progress() : needModels ? 0.f : 1.f);
+  auto* download = static_cast<gary::Button*>(g->GetControlWithTag(kDownload));
+  const auto downloadLabel = downloading ? std::string("cancel") : needModels ? "download " + humanBytes(missing_) : std::string("downloaded");
+  download->SetLabel(downloadLabel.c_str());
+  download->SetActive(downloading);
+  download->SetDisabled(!downloading && (!needModels || !idle || models_.empty()));
+  g->GetControlWithTag(kQuantControl)->SetDisabled(!idle || downloading);
+  g->GetControlWithTag(kDeviceControl)->SetDisabled(!idle);
+#endif
   const char* recordLabel = "record";
   if (take == TakePhase::recording) recordLabel = "finish take";
   if (take == TakePhase::saving) recordLabel = "saving take...";

@@ -4,14 +4,15 @@ this is [magenta-realtime-3](https://github.com/magenta/magenta-realtime/tree/v3
 
 it runs faster than realtime on a 5070 laptop GPU with 8 GB of VRAM using the Q4_K_M model. each 40 ms block takes about 30 ms at p95 ([benchmarks](docs/BENCHMARKS.md#rtx-5070-laptop-gpu)).
 
-this is mostly designed for downstream usage in [gary4local](https://github.com/betweentwomidnights/gary-localhost-installer), which runs it as the darius service. that server also supports the iPlug2 app in this repo for live realtime jamming. inside [gary4juce](https://github.com/betweentwomidnights/gary4juce), darius is used for offline accompaniment.
+this is mostly designed for downstream usage in [gary4local](https://github.com/betweentwomidnights/gary-localhost-installer), which runs it as the darius service. that server also supports MRTIPlug2Demo, the iPlug2 app in this repo, for live realtime jamming; MRTIPlug2Embedded does the same without a server. inside [gary4juce](https://github.com/betweentwomidnights/gary4juce), darius is used for offline accompaniment.
 
 ## built with mrt.cpp
 
 | Application | What it uses | Download |
 |---|---|---|
 | [gary4local](https://github.com/betweentwomidnights/gary-localhost-installer) + [gary4juce](https://github.com/betweentwomidnights/gary4juce) | the darius server, for offline accompaniment in the daw, on your own GPU or the remote backend | [installer and setup](https://github.com/betweentwomidnights/gary-localhost-installer) |
-| [MRTIPlug2Demo](docs/JAM.md) | live accompaniment for a guitar or any other input, as a standalone ASIO app or a VST3, through gary4local's darius server | [build from source](docs/JAM.md) (a packaged release is coming) |
+| [MRTIPlug2Demo](docs/JAM.md#mrtiplug2demo) | live accompaniment for a guitar or any other input, as a standalone app or a VST3, through gary4local's darius server | [build from source](docs/JAM.md#build-from-source) (a packaged release is coming) |
+| [MRTIPlug2Embedded](docs/JAM.md#mrtiplug2embedded) | the same live accompaniment as a standalone app that runs MRT3 itself and downloads its own models, no gary4local needed | [build from source](docs/JAM.md#build-from-source) (a packaged release is coming) |
 
 ![MRTIPlug2Demo connected to gary4local's darius server, playing drums with two style prompts](docs/img/mrtiplug2demo.png)
 

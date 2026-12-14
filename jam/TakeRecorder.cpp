@@ -1,9 +1,9 @@
 #include "TakeRecorder.h"
-
-#include <windows.h>
-#include <shlobj.h>
+#include "Platform.h"
 
 #include <chrono>
+#include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -16,21 +16,22 @@ namespace {
 class Take {
 public:
   void open(std::filesystem::path directory) {
-    if (directory.empty()) {
-      PWSTR music = nullptr;
-      if (FAILED(SHGetKnownFolderPath(FOLDERID_Music, KF_FLAG_DEFAULT, nullptr, &music)))
-        throw std::runtime_error("Could not find your Music folder");
-      directory = std::filesystem::path(music) / L"MRTIPlug2Demo";
-      CoTaskMemFree(music);
-    }
+    if (directory.empty()) directory = musicDirectory() / "MRTIPlug2Demo";
     std::filesystem::create_directories(directory);
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
-    wchar_t filename[90]{};
-    swprintf_s(filename, L"Take-%04d%02d%02d-%02d%02d%02d-%03d.wav",
-               now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+    const auto now = std::chrono::system_clock::now();
+    const auto seconds = std::chrono::system_clock::to_time_t(now);
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+    std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &seconds);
+#else
+    localtime_r(&seconds, &local);
+#endif
+    char filename[64];
+    std::snprintf(filename, sizeof(filename), "Take-%04d%02d%02d-%02d%02d%02d-%03d.wav", local.tm_year + 1900,
+                  local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec, static_cast<int>(milliseconds));
     file_.open(directory / filename, std::ios::binary | std::ios::trunc);
-    if (!file_) throw std::runtime_error("Could not open a WAV in Music/MRTIPlug2Demo");
+    if (!file_) throw std::runtime_error("Could not open a WAV in Music/" + utf8(directory.filename()));
     bytes_ = 0;
     file_.write("RIFF", 4);
     value<uint32_t>(36);

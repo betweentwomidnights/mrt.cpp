@@ -12,7 +12,7 @@ For each tick, call `reply` to take one accompaniment block, then call `advance`
 
 Serialize calls on a worker and send PCM to and from the audio callback via queues. To change styles, use `encode_style` on a context owned by a style worker and pass the 12 resulting tokens to `set_style` on the inference worker. Call `set_style` with a null token pointer and a count of zero to clear the style. `mrt_stream_config_v1` takes the same three guidance values at creation. From runtime 0.2.0 the table also has `controls_init` and `set_controls`, which change temperature, top-k and guidance on the next `advance`. Check the table's `size` before calling them. The seed and role stay as created. Pass the byte size in `mrt_stream_timing_v1.size` to receive codec encode, transformer, and codec decode durations in microseconds. A failed argument check leaves the tick available to retry. A runtime failure during `advance` requires a new stream.
 
-The standalone MRTIPlug2Demo app uses `/stream` for the Spark and this table for its [opt-in local mode](JAM.md#run-mrtiplug2demo-on-this-computer). Both paths use the same causal engine and playout timing.
+MRTIPlug2Demo uses `/stream` for a darius server or the Spark. [MRTIPlug2Embedded](JAM.md#mrtiplug2embedded) uses this table, as does either app with a [development runtime](JAM.md#run-a-development-runtime-in-either-app). Both paths use the same causal engine and playout timing.
 
 ## Native server
 
