@@ -1,4 +1,4 @@
-name: Darius Windows packages
+name: darius Windows packages
 
 on:
   workflow_dispatch:

@@ -13,7 +13,7 @@ add_library(mrt-jam-stream STATIC SparkStream.cpp LocalStream.cpp TakeRecorder.c
 target_compile_definitions(mrt-jam-stream PRIVATE NOMINMAX)
 target_include_directories(mrt-jam-stream PRIVATE ../include)
 target_link_libraries(mrt-jam-stream PUBLIC winhttp shell32 ole32)
-# The VST3 shares the app's source. It reaches MRT3 through a Darius server,
+# The VST3 shares the app's source. It reaches MRT3 through a darius server,
 # such as gary4local's, so the model never loads inside the host.
 iplug_add_plugin(MRTIPlug2Demo
   SOURCES MRTIPlug2Demo.cpp MRTIPlug2Demo.h GaryControls.h resources/resource.h
