@@ -14,7 +14,7 @@ namespace {
 void usage(std::ostream & out) {
     out << "Usage: mrt-codec encode CODEC.gguf INPUT.wav [options]\n"
         << "       mrt-codec decode CODEC.gguf CODES.txt OUTPUT.wav [options]\n"
-        << "  --backend cpu|cuda|vulkan  GGML backend (default cpu)\n"
+        << "  --backend cpu|cuda|vulkan|metal  GGML backend (default cpu)\n"
         << "  --threads N        CPU threads (default 8)\n"
         << "  --levels N         Codebook levels (encode default 8, decode default 12)\n"
         << "  --stream           Use causal frame-by-frame codec state\n"

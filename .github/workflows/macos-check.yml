@@ -1,0 +1,38 @@
+name: Darius macOS build
+
+# Builds and tests the Apple Silicon package unsigned. The release archive is
+# built, signed and notarized on a Mac with ci/package-macos.py --require-signing
+# and attached by hand; see docs/DISTRIBUTION.md.
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: macos-arm64 Metal
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        run: brew install ninja
+      - name: Build, stage, and verify the package
+        # Hosted runners are virtual machines, so Metal may not be usable there.
+        run: |
+          python3 ci/package-macos.py --build-dir "$RUNNER_TEMP/mrt-build" --output-dir dist-macos --allow-no-metal
+          (cd dist-macos && shasum -a 256 -c SHA256SUMS-macos)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darius-macos-arm64-unsigned
+          path: |
+            dist-macos/*.zip
+            dist-macos/SHA256SUMS-macos
+          if-no-files-found: error
