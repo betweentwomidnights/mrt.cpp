@@ -4,8 +4,9 @@ name: Darius macOS build
 # secrets are available (not on pull requests from forks), it is also signed and
 # notarized, the same way sa3.cpp's macOS release is. A published release builds
 # its tag, must be signed, and attaches the archive and SHA256SUMS-macos to the
-# release. If no hosted runner picks that up, a dispatch with release_tag set
-# does the same on the maintainer's Mac.
+# release. If no hosted runner has started a release build after 15 minutes,
+# the fallback job hands it to the maintainer's Mac; a dispatch with
+# macos_runner=self-hosted and release_tag set does the same by hand.
 on:
   workflow_dispatch:
     inputs:
@@ -28,6 +29,39 @@ permissions:
   contents: read
 
 jobs:
+  # GitHub has no "this runner, or else that one". While a release's hosted
+  # build waits for a runner, this job watches it. If it still hasn't started
+  # after 15 minutes, the job dispatches this workflow on the maintainer's Mac
+  # with the same tag, then cancels this run, so a hosted runner that frees up
+  # later can't build and attach a second copy. If the Mac is offline, the
+  # dispatched run waits for it.
+  fallback:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.macos_runner != 'self-hosted')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: write
+    steps:
+      - name: Hand the build to the maintainer's Mac if no hosted runner takes it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          WAIT_MINUTES: 15
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            status="$(gh api "$jobs" --jq '.jobs[] | select(.name == "macos-arm64 Metal") | .status' || true)"
+            case "$status" in
+              queued|waiting|pending|requested|'') sleep 30 ;;
+              *) echo "a hosted runner took the build ($status)"; exit 0 ;;
+            esac
+          done
+          echo "no hosted macOS runner after $WAIT_MINUTES minutes: building $RELEASE_TAG on the maintainer's Mac"
+          gh workflow run macos-check.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_TAG" \
+            -f macos_runner=self-hosted -f release_tag="$RELEASE_TAG"
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
   package:
     name: macos-arm64 Metal
     # Hosted macOS arm64 runners are often unavailable. A dispatch with
