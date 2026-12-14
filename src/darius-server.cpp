@@ -180,7 +180,10 @@ std::string props() {
         yyjson_mut_obj_add_str(doc.get(), item, "backend", ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)));
         yyjson_mut_obj_add_str(doc.get(), item, "name", p.name);
         yyjson_mut_obj_add_str(doc.get(), item, "description", p.description);
-        yyjson_mut_obj_add_str(doc.get(), item, "type", p.type == GGML_BACKEND_DEVICE_TYPE_CPU ? "CPU" : "GPU");
+        // The same names as audiocraft.cpp's probe, which gary4local reads.
+        yyjson_mut_obj_add_str(doc.get(), item, "type", p.type == GGML_BACKEND_DEVICE_TYPE_CPU ? "cpu" :
+                               p.type == GGML_BACKEND_DEVICE_TYPE_IGPU ? "igpu" :
+                               p.type == GGML_BACKEND_DEVICE_TYPE_GPU ? "gpu" : "accel");
         yyjson_mut_obj_add_uint(doc.get(), item, "memory_total_bytes", p.memory_total);
     }
     return write_json(doc.get());
