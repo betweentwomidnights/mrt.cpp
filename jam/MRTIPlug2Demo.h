@@ -54,6 +54,8 @@ private:
   mrtjam::LivePrompts prompts_;
   std::array<bool, mrtjam::maxStyles> styleVisible_{true};
   std::array<int, mrtjam::maxStyles> diceCategory_{};
+  // The weights last sent to the stream, so OnIdle can catch host changes.
+  std::array<int, mrtjam::maxStyles> publishedWeights_{};
   mrtjam::Block captured_{};
   std::array<mrtjam::Block, mrtjam::slots> future_{};
   std::atomic<int> missed_{0};

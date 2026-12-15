@@ -340,7 +340,8 @@ void MRTIPlug2Demo::updateStyleRows(IGraphics& g) {
 void MRTIPlug2Demo::publishStyles() {
   LivePrompts active;
   for (int row = 0; row < maxStyles; ++row) {
-    if (styleVisible_[row]) active[row] = {prompts_[row].text, GetParam(kStyleWeight + row)->Int()};
+    publishedWeights_[row] = GetParam(kStyleWeight + row)->Int();
+    if (styleVisible_[row]) active[row] = {prompts_[row].text, publishedWeights_[row]};
   }
   stream_.setStyles(active);
 }
@@ -439,6 +440,14 @@ void MRTIPlug2Demo::refreshModels() {
 
 void MRTIPlug2Demo::OnIdle() {
   stream_.setControls(soundControls());
+  // Automation and MIDI-mapped knobs change the weights without touching the
+  // sliders, so look for changes here as the sound controls do.
+  for (int row = 0; row < maxStyles; ++row) {
+    if (GetParam(kStyleWeight + row)->Int() != publishedWeights_[row]) {
+      publishStyles();
+      break;
+    }
+  }
 #if defined(MRT_JAM_EMBEDDED)
   bool downloaded = false;
   std::string outcome;
