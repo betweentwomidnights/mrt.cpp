@@ -42,14 +42,14 @@ JAM = ROOT / 'jam'
 TAG_PREFIX = 'mrtiplug2-v'
 # The darius runtime MRTIPlug2Embedded ships. These are the archives and
 # checksums gary4local pins for the same release.
-RUNTIME = 'v0.3.0'
+RUNTIME = 'v0.4.0'
 RUNTIME_URL = f'https://github.com/betweentwomidnights/mrt.cpp/releases/download/{RUNTIME}/'
 ARCHIVES = {
-    'core': ('darius-v0.3.0-windows-x64-core.zip', '9d500ebc4ff5008b20732af522bd6815fb1187c7989bcd629996aae487777f7d'),
-    'vulkan': ('darius-v0.3.0-windows-x64-vulkan.zip', '12b741c19943aa77afe1c4bc2c069e5878c0d4e569519e52559c7be30cdc4f23'),
-    'standalone': ('darius-v0.3.0-windows-x64-standalone.zip',
-                   '118f3c7d4f5e497d939bcff5d4ac9606b24a70c28ab47671bc3af0c0c5010164'),
-    'macos': ('darius-v0.3.0-macos-arm64.zip', 'd32dcbf887aeab2924bde218affc0f4eab7fb4b7435eaa5b3398ac2ccd4ea3b7'),
+    'core': ('darius-v0.4.0-windows-x64-core.zip', '27b77fc2bbb97818e274f8a97029710299aaa07448726c3d91938b5659224e5e'),
+    'vulkan': ('darius-v0.4.0-windows-x64-vulkan.zip', '043c33fece88f16c70ed1c93192c4091caabefa9f12b59d3da37f82d17168aa6'),
+    'standalone': ('darius-v0.4.0-windows-x64-standalone.zip',
+                   'e22681ff8f955c42c6d9aa9a72620928ff2ab3a10b093e3c33189643c95c7cb8'),
+    'macos': ('darius-v0.4.0-macos-arm64.zip', '1c3eb6d2403790b6cec40829cd6ae564ed30609c448b620b51870a96e15ed908'),
 }
 # What the app needs from a runtime archive: libraries, Metal kernels and notices.
 # The darius tools and C headers stay out.

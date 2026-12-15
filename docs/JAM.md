@@ -121,7 +121,7 @@ open build-jam/out/MRTIPlug2Demo.app
 
 The apps land in `build-jam/out`. A freshly built MRTIPlug2Embedded has no runtime beside it, so set `MRT_JAM_LOCAL_RUNTIME` as above, or package it.
 
-`ci/package-jam.py` packages both products from a build. It downloads the pinned darius runtime archives (currently v0.3.0, the same archives and checksums gary4local pins), checks them, puts the runtime beside MRTIPlug2Embedded (`runtime\` on Windows, `Contents/Frameworks` with the Metal kernels in `Contents/Resources` on macOS), and loads it once to check its C ABI and version:
+`ci/package-jam.py` packages both products from a build. It downloads the pinned darius runtime archives (currently v0.4.0, the same archives and checksums gary4local pins), checks them, puts the runtime beside MRTIPlug2Embedded (`runtime\` on Windows, `Contents/Frameworks` with the Metal kernels in `Contents/Resources` on macOS), and loads it once to check its C ABI and version:
 
 ```sh
 python3 ci/package-jam.py --build-dir build-jam --output-dir dist-jam
