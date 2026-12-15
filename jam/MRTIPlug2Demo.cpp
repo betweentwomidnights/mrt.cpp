@@ -36,7 +36,8 @@ constexpr bool embedded = true;
 constexpr bool embedded = false;
 #endif
 // Version 2 adds the preset's name and baseline after the style rows.
-constexpr int stateVersion = 2;
+// Version 3 saves the parameters in their current order.
+constexpr int stateVersion = 3;
 
 // Layout, in points. The window grows by one row pitch for each style prompt.
 // The embedded app adds a strip for its models and device under the status.
@@ -139,9 +140,11 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
   GetParam(kModel)->InitEnum("Checkpoint", 0, {"MRT3 base", "DnB LoRA 10%", "DnB LoRA full"});
   if (hostedPlugin) GetParam(kGuitarInput)->InitEnum("Channels", 2, {"Left", "Right", "Stereo"});
   else GetParam(kGuitarInput)->InitEnum("Input", 1, {"Input 1", "Input 2", "Stereo"});
-  GetParam(kDelay)->InitEnum("Playout", 0, {"0 ms", "40 ms"});
-  GetParam(kDry)->InitDouble("Dry", 0., 0., 100., 1., "%");
-  GetParam(kWet)->InitDouble("Wet", 70., 0., 100., 1., "%");
+  GetParam(kDelay)->InitEnum("Extra delay", 0, {"0 ms", "40 ms"});
+  // In the plug-in, dry is the level of the track passing through. In the app
+  // it is the monitor level of the guitar, which a direct monitor usually covers.
+  GetParam(kDry)->InitDouble("Dry", hostedPlugin ? 100. : 0., 0., 100., 1., "%");
+  GetParam(kWet)->InitDouble("Accompaniment", 70., 0., 100., 1., "%");
   GetParam(kRole)->InitEnum("Role", 1, {"Bass", "Drums", "Other", "Bass + drums", "Bass + other", "Drums + other", "All parts"});
   for (int i = 0; i < maxStyles; ++i) {
     const auto name = "Style weight " + std::to_string(i + 1);
@@ -150,7 +153,7 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
   // A quiet source reaches the codec as quiet audio. Raise it until the input
   // meter peaks near, not over, 100%.
   GetParam(kInputGain)->InitDouble("Input gain", 0., 0., 24., 0.5, "dB");
-  GetParam(kSource)->InitEnum("Source", 0, {"This track", "Sidechain"});
+  GetParam(kSource)->InitEnum("MRT3 hears", 0, {"This track", "Sidechain"});
   // MRT3 was trained with these guidance ranges and steps. The defaults are its recommended values.
   GetParam(kStyleGuidance)->InitDouble("Style guidance", 1.4, -1., 4., .2, "", IParam::kFlagStepped);
   GetParam(kAudioGuidance)->InitDouble("Audio guidance", .6, 0., 2., .1, "", IParam::kFlagStepped);
@@ -225,18 +228,22 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
       g->AttachControl(new Text(column(choiceTop + 18, choiceBottom, 4, 0), "mrt3 base", Label(12.f, COLOR_WHITE)));
 #endif
     g->AttachControl(at(column(choiceTop, choiceBottom, 4, 1), new Choice(kGuitarInput, hostedPlugin ? "channels" : "guitar input")));
-    g->AttachControl(at(column(choiceTop, choiceBottom, 4, 2), new Choice(kRole, "role")), kRoleControl);
+    g->AttachControl(at(column(choiceTop, choiceBottom, 4, 2), new Choice(kRole, "role")), kRoleControl)
+        ->SetTooltip("The parts MRT3 plays. It is set when a session starts, so stop to change it.");
     g->AttachControl(at(column(choiceTop, choiceBottom, 4, 3), new Choice(kDelay, "extra delay")));
 
+    // Levels, in the order hosts list them: what MRT3 hears, dry, input gain, accompaniment.
     const float levelTop = 160 + strip, levelBottom = 204 + strip;
+    const int levels = hostedPlugin ? 4 : 3;
+    int level = 0;
     if (hostedPlugin)
-      g->AttachControl(at(column(levelTop, levelBottom, 3, 0), new Choice(kSource, "MRT3 hears")))
+      g->AttachControl(at(column(levelTop, levelBottom, levels, level++), new Choice(kSource, "MRT3 hears")))
           ->SetTooltip("This track, or the track you pick as this plug-in's sidechain input");
-    else
-      g->AttachControl(at(column(levelTop, levelBottom, 3, 0), new Slider(kDry, "dry")));
-    g->AttachControl(at(column(levelTop, levelBottom, 3, 1), new Slider(kInputGain, "input gain")))
+    g->AttachControl(at(column(levelTop, levelBottom, levels, level++), new Slider(kDry, "dry")))
+        ->SetTooltip(hostedPlugin ? "The level of this track passing through" : "Monitor level of your input. Leave it at zero when your interface monitors it.");
+    g->AttachControl(at(column(levelTop, levelBottom, levels, level++), new Slider(kInputGain, "input gain")))
         ->SetTooltip("Raise a quiet source until the input meter peaks near 100%");
-    g->AttachControl(at(column(levelTop, levelBottom, 3, 2), new Slider(kWet, "accompaniment")));
+    g->AttachControl(at(column(levelTop, levelBottom, levels, level++), new Slider(kWet, "accompaniment")));
 
     g->AttachControl(at(column(216 + strip, 254 + strip, 2, 0), new Button([this](IControl*) {
       const auto state = stream_.phase();
@@ -757,8 +764,8 @@ void MRTIPlug2Demo::ProcessBlock(sample** inputs, sample** outputs, int frames) 
     const double wetLeft = playing_ ? playing_->pcm[at] / 32768. : 0.;
     const double wetRight = playing_ ? playing_->pcm[at + 1] / 32768. : 0.;
     if (hostedPlugin) {
-      outputs[0][i] = inputs[0][i] + wet * wetLeft;
-      outputs[1][i] = inputs[1][i] + wet * wetRight;
+      outputs[0][i] = dry * inputs[0][i] + wet * wetLeft;
+      outputs[1][i] = dry * inputs[1][i] + wet * wetRight;
     } else {
       outputs[0][i] = std::clamp(dry * left + wet * wetLeft, -1., 1.);
       outputs[1][i] = std::clamp(dry * right + wet * wetRight, -1., 1.);
@@ -800,7 +807,7 @@ bool MRTIPlug2Demo::SerializeState(IByteChunk& chunk) const {
 int MRTIPlug2Demo::UnserializeState(const IByteChunk& chunk, int startPos) {
   int version = 0;
   int position = chunk.Get(&version, startPos);
-  if (position < 0 || version < 1 || version > stateVersion) return UnserializeParams(chunk, startPos);
+  if (position < 0 || version < 1 || version > stateVersion) return unserializeOldParams(chunk, startPos);
   for (int row = 0; row < maxStyles && position >= 0; ++row) {
     int visible = 0;
     WDL_String text;
@@ -822,7 +829,33 @@ int MRTIPlug2Demo::UnserializeState(const IByteChunk& chunk, int startPos) {
     }
   }
   presetNotice_.clear();
-  return position < 0 ? position : UnserializeParams(chunk, position);
+  if (position < 0) return position;
+  return version < 3 ? unserializeOldParams(chunk, position) : UnserializeParams(chunk, position);
+}
+
+// Before state version 3 the parameters were saved in the order of this list.
+int MRTIPlug2Demo::unserializeOldParams(const IByteChunk& chunk, int startPos) {
+  static constexpr int oldOrder[] {
+    kModel, kGuitarInput, kDelay, kDry, kWet, kRole, kStyleWeight, kStyleWeight + 1, kStyleWeight + 2, kStyleWeight + 3,
+    kInputGain, kSource, kStyleGuidance, kAudioGuidance, kRoleGuidance, kTemperature, kTopK,
+#if defined(MRT_JAM_EMBEDDED)
+    kQuant, kDevice,
+#endif
+  };
+  static_assert(sizeof(oldOrder) / sizeof(oldOrder[0]) == kParams, "every parameter has an old position");
+  int position = startPos;
+  ENTER_PARAMS_MUTEX
+  for (const int param : oldOrder) {
+    double value = 0.;
+    position = chunk.Get(&value, position);
+    if (position < 0) break;
+    GetParam(param)->Set(value);
+  }
+  // The plug-in used to pass its track through at full level whatever dry said.
+  if (hostedPlugin) GetParam(kDry)->Set(100.);
+  OnParamReset(kPresetRecall);
+  LEAVE_PARAMS_MUTEX
+  return position;
 }
 
 void MRTIPlug2Demo::OnRestoreState() {
