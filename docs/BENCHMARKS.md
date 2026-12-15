@@ -81,6 +81,23 @@ With CUDA replay enabled, the 60-second Q8_0 paced WAV run met all 1,492 playbac
 
 To compare the two dispatch paths on one build, run the transformer timing command with and without `GGML_CUDA_DISABLE_GRAPHS=1`. To count replay launches, profile the streaming command with `nsys profile --trace=cuda,nvtx --cuda-graph-trace=graph` and inspect `cudaGraphLaunch` and `cudaStreamBeginCapture` in the CUDA API summary.
 
+### Streaming tick, before and after graph reuse
+
+Native Windows on the same GPU, built with CUDA 12.8, Vulkan SDK 1.4.350 and `GGML_CUDA_GRAPHS=ON`, using Q4_K_M and the F32 codec. A 48-second guitar take went through `mrt-generate --stream MODEL CODEC - - --stream-timing --seed 42` one 40 ms block at a time, as fast as the engine replied. The first 61 ticks were excluded, leaving 1,139. Times are p50 / p95 in milliseconds.
+
+| backend | build | encode | generate | decode | tick |
+|---|---|---|---|---|---|
+| CUDA | before | 4.30 / 6.11 | 16.60 / 18.32 | 6.55 / 7.76 | 27.78 / 30.43 |
+| CUDA | after | 1.83 / 2.54 | 13.20 / 14.99 | 3.35 / 4.38 | 18.62 / 20.60 |
+| CUDA, graphs off | before | 4.03 / 5.80 | 25.98 / 30.48 | 6.25 / 7.48 | 36.52 / 41.68 |
+| CUDA, graphs off | after | 3.82 / 5.15 | 25.35 / 28.34 | 4.05 / 5.08 | 33.38 / 37.20 |
+| Vulkan | before | 2.78 / 3.88 | 19.54 / 22.30 | 4.57 / 5.80 | 27.12 / 30.85 |
+| Vulkan | after | 2.65 / 3.81 | 17.48 / 19.84 | 4.17 / 5.63 | 24.61 / 27.69 |
+
+Four changes made the difference. The frame graph is built once after the 51-frame window fills, and the streaming codec graphs are built once per stream, so CUDA replays captured graphs instead of launching each kernel. KV rows are written with `SET_ROWS`, which both backends fuse with the key rotation. Transposed codec convolutions run as one regular convolution per output phase instead of convolving a zero-inserted input. Vulkan submits every 20 nodes instead of every 100. The output matched the earlier build to within one 16-bit step on both backends.
+
+ggml leaves CUDA graphs off before Volta, so Pascal cards such as the Quadro P4000 run the "graphs off" path even when built with `GGML_CUDA_GRAPHS=ON`. Setting `GGML_CUDA_GRAPHS_PRE_VOLTA=1` turns them on there. It is untested on Pascal so far.
+
 ## Reproduce the streaming replay
 
 ```sh
