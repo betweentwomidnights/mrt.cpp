@@ -7,8 +7,11 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 namespace mrt {
 namespace {
@@ -131,24 +134,6 @@ Tensor * to_spatial_first(ggml_context * ctx, Tensor * x) {
     return ggml_cont(ctx, ggml_permute(ctx, x, 2, 0, 1, 3));
 }
 
-Tensor * zero_insert(ggml_context * ctx, Tensor * x, Stride stride) {
-    const int64_t channels = x->ne[2];
-    int64_t freq = x->ne[0];
-    const int64_t time = x->ne[1];
-    if (stride.freq > 1) {
-        x = ggml_reshape_4d(ctx, x, 1, freq, time, channels);
-        x = ggml_pad(ctx, x, stride.freq - 1, 0, 0, 0);
-        freq *= stride.freq;
-        x = ggml_reshape_3d(ctx, x, freq, time, channels);
-    }
-    if (stride.time > 1) {
-        x = ggml_reshape_4d(ctx, x, freq, 1, time, channels);
-        x = ggml_pad(ctx, x, 0, stride.time - 1, 0, 0);
-        x = ggml_reshape_3d(ctx, x, freq, time * stride.time, channels);
-    }
-    return x;
-}
-
 std::string resample_name(const std::string & prefix, Stride stride, bool up) {
     return prefix + (up ? ".conv2dtranspose_" : ".conv2d_")
         + std::to_string(std::max(3, 2 * stride.time))
@@ -182,6 +167,33 @@ struct SpectroStream::Impl {
     const bool cuda;
     Histories encoder_history;
     Histories decoder_history;
+
+    // A transposed convolution as one regular convolution per output phase.
+    // Zero insertion would spend most of the layer multiplying zeros, and its
+    // padding runs with an innermost axis of one or two values.
+    struct Polyphase {
+        Context ctx{nullptr, ggml_free};
+        Buffer buffer{nullptr, ggml_backend_buffer_free};
+        Tensor * weight = nullptr;  // [taps_freq, taps_time, in, phases * out], phase fastest
+        Tensor * bias = nullptr;    // [phases * out]
+        int left_freq = 0, right_freq = 0, left_time = 0;
+        Stride stride = unit;
+    };
+    std::unordered_map<std::string, Polyphase> polyphases;
+    // A streaming frame has the same graph every tick: fixed shapes, with the
+    // convolution histories in their own buffers. Building it once skips a
+    // rebuild per tick and keeps node addresses stable, so CUDA can replay it.
+    struct StreamGraph {
+        std::vector<uint8_t> arena = graph_arena();
+        Allocator allocator;
+        Graph graph{arena};
+        Tensor * input = nullptr;
+        Tensor * output = nullptr;
+
+        explicit StreamGraph(ggml_backend_t backend) : allocator(graph_allocator(backend)) {}
+    };
+    std::unique_ptr<StreamGraph> encode_graph;
+    std::unique_ptr<StreamGraph> decode_graph;
     PCMFrame pending_pcm{};
     std::array<float, hop * 2> synthesis_tail{};
     bool encoder_primed = false;
@@ -237,12 +249,106 @@ struct SpectroStream::Impl {
         return padded;
     }
 
+    Polyphase & polyphase(const std::string & name, Stride stride) {
+        auto found = polyphases.find(name);
+        if (found != polyphases.end()) return found->second;
+        auto * w = weight(name + ".weight");
+        auto * b = weight(name + ".bias");
+        if (w->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
+            throw std::runtime_error("transposed codec filters must be F32: " + name);
+        }
+        const int kf = w->ne[0], kt = w->ne[1];
+        const int64_t in = w->ne[2], out = w->ne[3];
+        const int sf = stride.freq, st = stride.time, phases = sf * st;
+        // As a cross-correlation over the zero-inserted input, the layer pads
+        // frequency by left_f on the left (the inserted trailing zeros cover
+        // stride - 1 of the right side) and time by kt - 1 causal steps.
+        // Output phase p reads input offset d through tap s * d + left - p,
+        // when that tap exists.
+        const int left_f = std::min(kf - 1, (kf + sf - 1) / 2);
+        const int left_t = kt - 1;
+        auto offsets = [](int s, int k, int left) {
+            std::pair<int, int> range{std::numeric_limits<int>::max(), std::numeric_limits<int>::min()};
+            for (int p = 0; p < s; ++p) {
+                for (int a = 0; a < k; ++a) {
+                    const int shifted = p + a - left;
+                    if (((shifted % s) + s) % s) continue;
+                    range.first = std::min(range.first, shifted / s);
+                    range.second = std::max(range.second, shifted / s);
+                }
+            }
+            return range;
+        };
+        const auto [low_f, high_f] = offsets(sf, kf, left_f);
+        const auto [low_t, high_t] = offsets(st, kt, left_t);
+        const int taps_f = high_f - low_f + 1, taps_t = high_t - low_t + 1;
+
+        std::vector<float> source(size_t(ggml_nelements(w)));
+        std::vector<float> source_bias(static_cast<size_t>(out));
+        ggml_backend_tensor_get(w, source.data(), 0, ggml_nbytes(w));
+        ggml_backend_tensor_get(b, source_bias.data(), 0, ggml_nbytes(b));
+        std::vector<float> filters(size_t(taps_f) * taps_t * in * phases * out, 0.0f);
+        std::vector<float> biases(size_t(phases) * out);
+        for (int64_t c = 0; c < out; ++c) {
+            for (int pt = 0; pt < st; ++pt) {
+                for (int pf = 0; pf < sf; ++pf) {
+                    const int64_t column = pf + sf * pt + int64_t(phases) * c;
+                    biases[column] = source_bias[c];
+                    for (int64_t i = 0; i < in; ++i) {
+                        for (int dt = 0; dt < taps_t; ++dt) {
+                            const int bt = st * (low_t + dt) + left_t - pt;
+                            if (bt < 0 || bt >= kt) continue;
+                            for (int df = 0; df < taps_f; ++df) {
+                                const int af = sf * (low_f + df) + left_f - pf;
+                                if (af < 0 || af >= kf) continue;
+                                filters[df + taps_f * (dt + taps_t * (i + in * column))] =
+                                    source[af + kf * (bt + kt * (i + in * c))];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Polyphase result;
+        result.ctx.reset(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));
+        result.weight = ggml_new_tensor_4d(result.ctx.get(), GGML_TYPE_F32, taps_f, taps_t, in, phases * out);
+        result.bias = ggml_new_tensor_1d(result.ctx.get(), GGML_TYPE_F32, phases * out);
+        result.buffer.reset(ggml_backend_alloc_ctx_tensors(result.ctx.get(), backend.get()));
+        if (!result.buffer) throw std::runtime_error("could not allocate codec filters: " + name);
+        ggml_backend_tensor_set(result.weight, filters.data(), 0, filters.size() * sizeof(float));
+        ggml_backend_tensor_set(result.bias, biases.data(), 0, biases.size() * sizeof(float));
+        result.left_freq = -low_f;
+        result.right_freq = high_f;
+        result.left_time = -low_t;
+        if (high_t != 0) throw std::runtime_error("transposed codec filter is not causal: " + name);
+        result.stride = stride;
+        return polyphases.emplace(name, std::move(result)).first->second;
+    }
+
+    // [freq, time, phases * out] with the phase fastest, to [freq * sf, time * st, out].
+    static Tensor * interleave_phases(ggml_context * ctx, Tensor * y, Stride stride) {
+        const int64_t freq = y->ne[0], time = y->ne[1];
+        const int64_t out = y->ne[2] / (stride.freq * stride.time);
+        if (stride.freq > 1) {
+            y = ggml_reshape_4d(ctx, y, freq, time, stride.freq, stride.time * out);
+            y = ggml_cont(ctx, ggml_permute(ctx, y, 1, 2, 0, 3));
+        }
+        const int64_t wide = freq * stride.freq;
+        if (stride.time > 1) {
+            y = ggml_reshape_4d(ctx, y, wide, time, stride.time, out);
+            y = ggml_cont(ctx, ggml_permute(ctx, y, 0, 2, 1, 3));
+        }
+        return ggml_reshape_3d(ctx, y, wide, time * stride.time, out);
+    }
+
     // Activations are [frequency, time, channel] in GGML axis order.
     Tensor * conv(CodecGraph & build, Tensor * x, const std::string & name,
                   Stride stride = unit, bool transpose = false) {
         auto * ctx = build.ctx();
-        auto * w = weight(name + ".weight");
-        auto * bias = weight(name + ".bias");
+        const Polyphase * phased = transpose ? &polyphase(name, stride) : nullptr;
+        auto * w = phased ? phased->weight : weight(name + ".weight");
+        auto * bias = phased ? phased->bias : weight(name + ".bias");
         const int kf = w->ne[0], kt = w->ne[1];
         const int64_t in = w->ne[2], out = w->ne[3];
         if (in != x->ne[2] || bias->ne[0] != out || ggml_nelements(bias) != out) {
@@ -250,14 +356,10 @@ struct SpectroStream::Impl {
         }
 
         int fl, fr, tl, tr;
-        if (transpose) {
-            x = zero_insert(ctx, x, stride);
-            // Dilated-input cross-correlation. GGML's inserted trailing
-            // zeros already account for stride-1 of the right-side padding.
-            const int total_freq = kf + stride.freq - 2;
-            fl = std::min(kf - 1, (total_freq + 1) / 2);
-            fr = kf - 1 - fl;
-            tl = kt - 1;
+        if (phased) {
+            fl = phased->left_freq;
+            fr = phased->right_freq;
+            tl = phased->left_time;
             tr = 0;
             stride = unit;
         } else {
@@ -292,14 +394,17 @@ struct SpectroStream::Impl {
             return ggml_reshape_3d(ctx, y, freq, time, out);
         };
         const int64_t span = kf * kt * in;
+        Tensor * y = nullptr;
         if (kf == 1 && kt == 1 && stride.freq == 1 && stride.time == 1) {
             auto * cols = ggml_reshape_2d(ctx, to_channels_first(ctx, x), in, x->ne[0] * x->ne[1]);
-            return product(cols, ggml_reshape_2d(ctx, w, in, out), x->ne[0], x->ne[1]);
+            y = product(cols, ggml_reshape_2d(ctx, w, in, out), x->ne[0], x->ne[1]);
+        } else {
+            auto * cols = ggml_im2col(ctx, w, x, stride.freq, stride.time,
+                                     symmetric_freq, 0, 1, 1, true, GGML_TYPE_F32);
+            const int64_t freq = cols->ne[1], time = cols->ne[2];
+            y = product(ggml_reshape_2d(ctx, cols, span, freq * time), ggml_reshape_2d(ctx, w, span, out), freq, time);
         }
-        auto * cols = ggml_im2col(ctx, w, x, stride.freq, stride.time,
-                                 symmetric_freq, 0, 1, 1, true, GGML_TYPE_F32);
-        const int64_t freq = cols->ne[1], time = cols->ne[2];
-        return product(ggml_reshape_2d(ctx, cols, span, freq * time), ggml_reshape_2d(ctx, w, span, out), freq, time);
+        return phased ? interleave_phases(ctx, y, phased->stride) : y;
     }
 
     Tensor * encoder_block(CodecGraph & build, Tensor * x, int block) {
@@ -507,18 +612,23 @@ struct SpectroStream::Impl {
         samples.insert(samples.end(), input.begin(), input.begin() + hop * 2);
         pending_pcm = input;
         auto features = stft.analyze(samples, 0, frame_hops);
-        Graph g(arena);
-        auto * ctx = g.ctx.get();
-        auto * src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bins, frame_hops, 4);
-        ggml_set_input(src);
-        CodecGraph build{g, &encoder_history};
-        auto * output = quantize(ctx, encode_features(build, src), codes.size());
-        ggml_set_output(output);
-        g.append(output);
-        g.allocate(allocator.get());
-        ggml_backend_tensor_set(src, features.data(), 0, features.size() * sizeof(float));
-        g.compute(backend.get());
-        ggml_backend_tensor_get(output, codes.data(), 0, sizeof(codes));
+        if (!encode_graph) {
+            encode_graph = std::make_unique<StreamGraph>(backend.get());
+            auto & g = encode_graph->graph;
+            auto * ctx = g.ctx.get();
+            auto * src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bins, frame_hops, 4);
+            ggml_set_input(src);
+            CodecGraph build{g, &encoder_history};
+            auto * output = quantize(ctx, encode_features(build, src), codes.size());
+            ggml_set_output(output);
+            g.append(output);
+            g.allocate(encode_graph->allocator.get());
+            encode_graph->input = src;
+            encode_graph->output = output;
+        }
+        ggml_backend_tensor_set(encode_graph->input, features.data(), 0, features.size() * sizeof(float));
+        encode_graph->graph.compute(backend.get());
+        ggml_backend_tensor_get(encode_graph->output, codes.data(), 0, sizeof(codes));
         return true;
     }
 
@@ -528,22 +638,27 @@ struct SpectroStream::Impl {
             })) {
             throw std::runtime_error("invalid SpectroStream output code");
         }
-        Graph g(arena);
-        auto * ctx = g.ctx.get();
-        auto * input = g.input(codes.size());
-        CodecGraph build{g, &decoder_history};
-        auto * output = decode_features(build, dequantize(ctx, input, 1, codes.size()));
-        ggml_set_output(output);
-        g.append(output);
-        g.allocate(allocator.get());
-        ggml_backend_tensor_set(input, codes.data(), 0, sizeof(codes));
-        g.compute(backend.get());
+        if (!decode_graph) {
+            decode_graph = std::make_unique<StreamGraph>(backend.get());
+            auto & g = decode_graph->graph;
+            auto * ctx = g.ctx.get();
+            auto * input = g.input(codes.size());
+            CodecGraph build{g, &decoder_history};
+            auto * output = decode_features(build, dequantize(ctx, input, 1, codes.size()));
+            ggml_set_output(output);
+            g.append(output);
+            g.allocate(decode_graph->allocator.get());
+            decode_graph->input = input;
+            decode_graph->output = output;
+        }
+        ggml_backend_tensor_set(decode_graph->input, codes.data(), 0, sizeof(codes));
+        decode_graph->graph.compute(backend.get());
         if (!decoder_primed) {
             decoder_primed = true;
             return false;
         }
         std::vector<float> features(frame_hops * bins * 4);
-        ggml_backend_tensor_get(output, features.data(), 0, features.size() * sizeof(float));
+        ggml_backend_tensor_get(decode_graph->output, features.data(), 0, features.size() * sizeof(float));
         const auto samples = stft.synthesize(features, frame_hops, 0, &synthesis_tail);
         std::copy(samples.begin(), samples.end(), pcm.begin());
         return true;
