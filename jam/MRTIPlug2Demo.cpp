@@ -279,6 +279,10 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
     g->AttachControl(at(IRECT(right - 30, stylesTop + 5, right, stylesTop + 33), new Button([this, g](IControl*) {
       const auto first = std::find(styleVisible_.begin(), styleVisible_.end(), false);
       if (first == styleVisible_.end()) return;
+      // A new row starts silent, so whoever is playing the controls can roll
+      // or type a prompt and then fade it in instead of hearing it jump in.
+      const int row = static_cast<int>(first - styleVisible_.begin());
+      g->GetControlWithTag(rowTag(row, kWeightSlider))->SetValueFromUserInput(0.);
       *first = true;
       updateStyleRows(*g);
       publishStyles();
