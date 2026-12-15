@@ -70,6 +70,7 @@ std::filesystem::path applicationDataDirectory(const std::string& product) {
 }
 
 std::filesystem::path musicDirectory() { return knownFolder(FOLDERID_Music, "Music"); }
+std::filesystem::path documentsDirectory() { return knownFolder(FOLDERID_Documents, "Documents"); }
 #else
 std::filesystem::path environmentPath(const char* name) {
   const char* value = std::getenv(name);
@@ -101,6 +102,7 @@ std::filesystem::path applicationDataDirectory(const std::string& product) {
 }
 
 std::filesystem::path musicDirectory() { return home() / "Music"; }
+std::filesystem::path documentsDirectory() { return home() / "Documents"; }
 #endif
 
 std::string environmentText(const char* name) { return utf8(environmentPath(name)); }

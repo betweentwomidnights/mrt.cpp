@@ -19,7 +19,7 @@ using namespace mrtjam;
 
 namespace {
 enum Tags { kStatus = 1, kTransport, kRecord, kMeter, kRoleControl, kAddStyle, kStyleHelp, kFooter,
-            kModelStatus, kModelProgress, kDownload, kQuantControl, kDeviceControl, kSound,
+            kModelStatus, kModelProgress, kDownload, kQuantControl, kDeviceControl, kPresetName, kSound,
             kRows = kSound + (kTopK - kStyleGuidance + 1) };
 enum RowControl { kPromptField, kWeightSlider, kDice, kRemoveStyle, kRowControls };
 using Text = ITextControl;
@@ -35,7 +35,8 @@ constexpr bool embedded = true;
 #else
 constexpr bool embedded = false;
 #endif
-constexpr int stateVersion = 1;
+// Version 2 adds the preset's name and baseline after the style rows.
+constexpr int stateVersion = 2;
 
 // Layout, in points. The window grows by one row pitch for each style prompt.
 // The embedded app adds a strip for its models and device under the status.
@@ -73,6 +74,14 @@ std::filesystem::path takesDirectory() {
     return {};
   }
 }
+
+// Settings are matched by name in lower case, so "Top-k" is "top-k" in a preset.
+std::string presetKey(const char* name) {
+  std::string key = name ? name : "";
+  std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return key;
+}
+std::string presetKey(const std::string& name) { return presetKey(name.c_str()); }
 
 // A thin red bar for download progress.
 class ProgressBar : public IControl {
@@ -171,7 +180,16 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
     g->AttachPanelBackground(Background());
     g->EnableMouseOver(true);
     g->AttachControl(new Text(IRECT(left, 14, right, 44), PLUG_NAME, Label(22.f, COLOR_WHITE)));
-    g->AttachControl(new Text(IRECT(left, 14, right, 44), "MRT3", Label(12.f, Red(), EAlign::Far)));
+    // Presets: step back, the current preset (click for the menu), step on, save.
+    g->AttachControl(at(IRECT(right - 290, 17, right - 262, 41), new Button([this](IControl*) { stepPreset(-1); }, "<", Button::Icon::none, 13.f)))
+        ->SetTooltip("Previous preset");
+    g->AttachControl(at(IRECT(right - 258, 17, right - 88, 41), new MenuButton(
+        [this](IPopupMenu& menu) { fillPresetMenu(menu); }, [this](int item) { choosePresetMenuItem(item); }, 12.f)), kPresetName)
+        ->SetTooltip("Choose a preset. A preset holds the style prompts, role and sound controls.");
+    g->AttachControl(at(IRECT(right - 84, 17, right - 56, 41), new Button([this](IControl*) { stepPreset(1); }, ">", Button::Icon::none, 13.f)))
+        ->SetTooltip("Next preset");
+    g->AttachControl(at(IRECT(right - 52, 17, right, 41), new Button([this](IControl*) { savePreset(); }, "save", Button::Icon::none, 12.f)))
+        ->SetTooltip("Save the style prompts, role and sound controls as a preset");
     g->AttachControl(new Text(IRECT(left, 46, right, 66), "", Label(13.f, COLOR_WHITE)), kStatus);
     g->AttachControl(new Text(IRECT(left, 66, right, 84), "", Label()), kMeter);
     g->AttachControl(new IPanelControl(IRECT(left, 91, right, 92), FrameSoft()));
@@ -279,6 +297,10 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
     g->AttachControl(at(IRECT(right - 30, stylesTop + 5, right, stylesTop + 33), new Button([this, g](IControl*) {
       const auto first = std::find(styleVisible_.begin(), styleVisible_.end(), false);
       if (first == styleVisible_.end()) return;
+      // A new row starts silent, so whoever is playing the controls can roll
+      // or type a prompt and then fade it in instead of hearing it jump in.
+      const int row = static_cast<int>(first - styleVisible_.begin());
+      g->GetControlWithTag(rowTag(row, kWeightSlider))->SetValueFromUserInput(0.);
       *first = true;
       updateStyleRows(*g);
       publishStyles();
@@ -336,7 +358,8 @@ void MRTIPlug2Demo::updateStyleRows(IGraphics& g) {
 void MRTIPlug2Demo::publishStyles() {
   LivePrompts active;
   for (int row = 0; row < maxStyles; ++row) {
-    if (styleVisible_[row]) active[row] = {prompts_[row].text, GetParam(kStyleWeight + row)->Int()};
+    publishedWeights_[row] = GetParam(kStyleWeight + row)->Int();
+    if (styleVisible_[row]) active[row] = {prompts_[row].text, publishedWeights_[row]};
   }
   stream_.setStyles(active);
 }
@@ -396,6 +419,160 @@ void MRTIPlug2Demo::rollStyle(int row) {
   publishStyles();
 }
 
+Preset MRTIPlug2Demo::currentPreset() const {
+  Preset preset;
+  const auto* role = GetParam(kRole);
+  preset.role = role->GetDisplayText(role->Value());
+  for (int param = kStyleGuidance; param <= kTopK; ++param)
+    preset.values[presetKey(GetParam(param)->GetName())] = GetParam(param)->Value();
+  for (int row = 0; row < maxStyles; ++row)
+    if (styleVisible_[row]) preset.styles.push_back({GetParam(kStyleWeight + row)->Int(), prompts_[row].text});
+  return preset;
+}
+
+void MRTIPlug2Demo::setParameterFromUI(int param, double value) {
+  const double normalized = GetParam(param)->ToNormalized(value);
+  BeginInformHostOfParamChangeFromUI(param);
+  SendParameterValueFromUI(param, normalized);
+  EndInformHostOfParamChangeFromUI(param);
+  if (auto* g = GetUI()) g->ForControlWithParam(param, [normalized](IControl* control) { control->SetValueFromDelegate(normalized); });
+}
+
+void MRTIPlug2Demo::applyPreset(const Preset& preset) {
+  // The host hears each change, so it can record it and mark the set as changed.
+  const auto* role = GetParam(kRole);
+  for (int i = 0; i < role->NDisplayTexts(); ++i)
+    if (presetKey(role->GetDisplayTextAtIdx(i)) == presetKey(preset.role)) setParameterFromUI(kRole, i);
+  // A setting the preset leaves out returns to MRT3's recommended value.
+  for (int param = kStyleGuidance; param <= kTopK; ++param) {
+    const auto value = preset.values.find(presetKey(GetParam(param)->GetName()));
+    setParameterFromUI(param, value == preset.values.end() ? GetParam(param)->GetDefault() : value->second);
+  }
+  for (int row = 0; row < maxStyles; ++row) {
+    const bool shown = row < static_cast<int>(preset.styles.size());
+    styleVisible_[row] = shown;
+    prompts_[row].text = shown ? preset.styles[row].text : std::string{};
+    if (shown) setParameterFromUI(kStyleWeight + row, preset.styles[row].weight);
+  }
+  if (auto* g = GetUI()) {
+    for (int row = 0; row < maxStyles; ++row) {
+      auto* field = static_cast<PromptField*>(g->GetControlWithTag(rowTag(row, kPromptField)));
+      field->SetStr(prompts_[row].text.c_str());
+      field->SetDirty(false);
+    }
+    updateStyleRows(*g);
+  }
+  publishStyles();
+}
+
+void MRTIPlug2Demo::loadPreset(const std::filesystem::path& path) {
+  try {
+    applyPreset(readPreset(path));
+    presetName_ = utf8(path.stem());
+    presetBaseline_ = formatPreset(currentPreset());
+    presetNotice_.clear();
+  } catch (const std::exception& error) {
+    presetNotice_ = error.what();
+  }
+  updatePresetLabel();
+}
+
+void MRTIPlug2Demo::stepPreset(int direction) {
+  std::vector<std::filesystem::path> presets;
+  try {
+    presets = listPresets(presetsDirectory());
+  } catch (const std::exception& error) {
+    presetNotice_ = error.what();
+  }
+  if (presets.empty()) {
+    if (presetNotice_.empty()) presetNotice_ = "no presets saved yet";
+    updatePresetLabel();
+    return;
+  }
+  const auto count = static_cast<int>(presets.size());
+  const auto current = std::find_if(presets.begin(), presets.end(), [this](const auto& path) { return utf8(path.stem()) == presetName_; });
+  const int index = current == presets.end() ? (direction > 0 ? 0 : count - 1)
+                                             : (static_cast<int>(current - presets.begin()) + direction + count) % count;
+  loadPreset(presets[index]);
+}
+
+void MRTIPlug2Demo::fillPresetMenu(IPopupMenu& menu) {
+  presetMenuFiles_.clear();
+  try {
+    presetMenuFiles_ = listPresets(presetsDirectory());
+  } catch (const std::exception&) {
+  }
+  for (const auto& path : presetMenuFiles_) {
+    const auto name = utf8(path.stem());
+    menu.AddItem(name.c_str(), -1, name == presetName_ ? IPopupMenu::Item::kChecked : IPopupMenu::Item::kNoFlags);
+  }
+  if (presetMenuFiles_.empty()) menu.AddItem("no presets saved yet", -1, IPopupMenu::Item::kDisabled);
+  menu.AddSeparator();
+  menu.AddItem("save preset...");
+  menu.AddItem("show presets folder");
+}
+
+void MRTIPlug2Demo::choosePresetMenuItem(int item) {
+  const int files = static_cast<int>(presetMenuFiles_.size());
+  const int actions = std::max(files, 1) + 1; // the files, or the empty note, then the separator
+  if (item < files) loadPreset(presetMenuFiles_[item]);
+  else if (item == actions) savePreset();
+  else if (item == actions + 1) {
+    try {
+      const auto directory = presetsDirectory();
+      std::filesystem::create_directories(directory);
+      WDL_String path(utf8(directory).c_str());
+      if (auto* g = GetUI()) g->RevealPathInExplorerOrFinder(path);
+    } catch (const std::exception& error) {
+      presetNotice_ = error.what();
+    }
+  }
+}
+
+void MRTIPlug2Demo::savePreset() {
+  auto* g = GetUI();
+  if (!g) return;
+  std::filesystem::path directory;
+  try {
+    directory = presetsDirectory();
+    std::filesystem::create_directories(directory);
+  } catch (const std::exception& error) {
+    presetNotice_ = error.what();
+    return;
+  }
+  // The dialog asks before replacing a file. Its handler runs once it closes,
+  // which is later on macOS.
+  WDL_String fileName(presetName_.empty() ? "my preset" : presetName_.c_str());
+  WDL_String path(utf8(directory).c_str());
+  g->PromptForFile(fileName, path, EFileAction::Save, presetExtension, [this](const WDL_String& chosen, const WDL_String&) {
+    if (!chosen.GetLength()) return;
+    auto target = std::filesystem::u8path(chosen.Get());
+    if (target.extension() != std::string(".") + presetExtension) target += std::string(".") + presetExtension;
+    try {
+      const auto preset = currentPreset();
+      writePreset(target, preset);
+      presetName_ = utf8(target.stem());
+      presetBaseline_ = formatPreset(preset);
+      presetNotice_.clear();
+    } catch (const std::exception& error) {
+      presetNotice_ = error.what();
+    }
+    updatePresetLabel();
+  });
+}
+
+void MRTIPlug2Demo::updatePresetLabel() {
+  auto* g = GetUI();
+  if (!g) return;
+  auto* button = static_cast<gary::MenuButton*>(g->GetControlWithTag(kPresetName));
+  if (!button) return;
+  std::string label;
+  if (!presetNotice_.empty()) label = presetNotice_;
+  else if (presetName_.empty()) label = "no preset";
+  else label = presetName_ + (formatPreset(currentPreset()) == presetBaseline_ ? "" : " *");
+  button->SetLabel(label.c_str());
+}
+
 void MRTIPlug2Demo::OnReset() {
   recorder_.finish();
   stream_.stop();
@@ -435,6 +612,15 @@ void MRTIPlug2Demo::refreshModels() {
 
 void MRTIPlug2Demo::OnIdle() {
   stream_.setControls(soundControls());
+  updatePresetLabel();
+  // Automation and MIDI-mapped knobs change the weights without touching the
+  // sliders, so look for changes here as the sound controls do.
+  for (int row = 0; row < maxStyles; ++row) {
+    if (GetParam(kStyleWeight + row)->Int() != publishedWeights_[row]) {
+      publishStyles();
+      break;
+    }
+  }
 #if defined(MRT_JAM_EMBEDDED)
   bool downloaded = false;
   std::string outcome;
@@ -606,13 +792,15 @@ bool MRTIPlug2Demo::SerializeState(IByteChunk& chunk) const {
     chunk.Put(&visible);
     chunk.PutStr(prompts_[row].text.c_str());
   }
+  chunk.PutStr(presetName_.c_str());
+  chunk.PutStr(presetBaseline_.c_str());
   return SerializeParams(chunk);
 }
 
 int MRTIPlug2Demo::UnserializeState(const IByteChunk& chunk, int startPos) {
   int version = 0;
   int position = chunk.Get(&version, startPos);
-  if (position < 0 || version != stateVersion) return UnserializeParams(chunk, startPos);
+  if (position < 0 || version < 1 || version > stateVersion) return UnserializeParams(chunk, startPos);
   for (int row = 0; row < maxStyles && position >= 0; ++row) {
     int visible = 0;
     WDL_String text;
@@ -622,6 +810,18 @@ int MRTIPlug2Demo::UnserializeState(const IByteChunk& chunk, int startPos) {
     styleVisible_[row] = visible != 0;
     prompts_[row].text = text.Get();
   }
+  presetName_.clear();
+  presetBaseline_.clear();
+  if (version >= 2 && position >= 0) {
+    WDL_String name, baseline;
+    position = chunk.GetStr(name, position);
+    if (position >= 0) position = chunk.GetStr(baseline, position);
+    if (position >= 0) {
+      presetName_ = name.Get();
+      presetBaseline_ = baseline.Get();
+    }
+  }
+  presetNotice_.clear();
   return position < 0 ? position : UnserializeParams(chunk, position);
 }
 

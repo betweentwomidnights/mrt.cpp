@@ -17,6 +17,7 @@ std::filesystem::path moduleDirectory();
 // and ~/Library/Application Support/<product> on macOS.
 std::filesystem::path applicationDataDirectory(const std::string& product);
 std::filesystem::path musicDirectory();
+std::filesystem::path documentsDirectory();
 
 // UTF-8 text of a path, for messages and the runtime's C strings.
 std::string utf8(const std::filesystem::path& path);

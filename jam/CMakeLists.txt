@@ -18,7 +18,7 @@ include("${IPLUG2_DIR}/iPlug2.cmake")
 find_package(iPlug2 REQUIRED)
 
 # The stream, take recorder and model store both products share.
-add_library(mrt-jam-stream STATIC SparkStream.cpp LocalStream.cpp TakeRecorder.cpp ModelStore.cpp Platform.cpp)
+add_library(mrt-jam-stream STATIC SparkStream.cpp LocalStream.cpp TakeRecorder.cpp ModelStore.cpp Platform.cpp Presets.cpp)
 target_include_directories(mrt-jam-stream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ../include)
 if(WIN32)
   target_compile_definitions(mrt-jam-stream PRIVATE NOMINMAX)
