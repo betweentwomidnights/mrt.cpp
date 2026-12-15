@@ -2,6 +2,7 @@
 #include "IPlug_include_in_plug_hdr.h"
 #include "SparkStream.h"
 #include "TakeRecorder.h"
+#include "Presets.h"
 #if defined(MRT_JAM_EMBEDDED)
 #include "ModelStore.h"
 #endif
@@ -18,6 +19,8 @@ enum Params {
 #endif
   kParams
 };
+
+namespace iplug::igraphics { class IPopupMenu; }
 
 class MRTIPlug2Demo final : public iplug::Plugin {
 public:
@@ -36,6 +39,21 @@ private:
   void publishStyles();
   void rollStyle(int row);
   mrtjam::SoundControls soundControls() const;
+  // Presets. The bar at the top steps through the presets folder, lists it in
+  // a menu, and saves what MRT3 plays now under a new name.
+  mrtjam::Preset currentPreset() const;
+  void applyPreset(const mrtjam::Preset& preset);
+  void setParameterFromUI(int param, double value);
+  void loadPreset(const std::filesystem::path& path);
+  void stepPreset(int direction);
+  void fillPresetMenu(iplug::igraphics::IPopupMenu& menu);
+  void choosePresetMenuItem(int item);
+  void savePreset();
+  void updatePresetLabel();
+  std::string presetName_;     // empty until a preset is loaded or saved
+  std::string presetBaseline_; // the preset as loaded, to show when it has been changed
+  std::string presetNotice_;   // a failed load or save, shown until the next preset action
+  std::vector<std::filesystem::path> presetMenuFiles_;
   const std::filesystem::path localRuntime_ = runtimeDirectory();
   static std::filesystem::path runtimeDirectory();
 #if defined(MRT_JAM_EMBEDDED)

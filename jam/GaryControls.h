@@ -81,7 +81,10 @@ public:
     g.FillRoundRect(!enabled ? DisabledFill() : filled ? Red() : ButtonFill(), mRECT, corner);
     g.DrawRoundRect(enabled ? Red() : TextFaint(), mRECT, corner);
     if (icon_ == Icon::dice) DrawDice(g, mRECT, text);
-    else g.DrawText(Label(textSize_, text, EAlign::Center), label_.c_str(), mRECT.GetPadded(-4.f));
+    else {
+      const IText style = Label(textSize_, text, EAlign::Center);
+      g.DrawText(style, FitText(g, style, label_, mRECT.W() - 12.f).c_str(), mRECT.GetPadded(-4.f));
+    }
   }
 
   void OnMouseDown(float, float, const IMouseMod& mod) override {
@@ -94,6 +97,30 @@ private:
   Icon icon_;
   float textSize_;
   bool active_ = false;
+};
+
+// A button that opens a menu. fill builds the menu each time it opens, so it
+// lists what is current, and chosen gets the index of the item picked.
+class MenuButton : public Button {
+public:
+  MenuButton(std::function<void(IPopupMenu&)> fill, std::function<void(int)> chosen, float textSize = 13.f)
+      : Button(nullptr, "", Icon::none, textSize), fill_(std::move(fill)), chosen_(std::move(chosen)) {}
+
+  void OnMouseDown(float, float, const IMouseMod& mod) override {
+    if (!mod.L || !fill_) return;
+    menu_.Clear();
+    fill_(menu_);
+    if (menu_.NItems()) GetUI()->CreatePopupMenu(*this, menu_, mRECT);
+  }
+
+  void OnPopupMenuSelection(IPopupMenu* menu, int) override {
+    if (menu && chosen_ && menu->GetChosenItemIdx() >= 0) chosen_(menu->GetChosenItemIdx());
+  }
+
+private:
+  std::function<void(IPopupMenu&)> fill_;
+  std::function<void(int)> chosen_;
+  IPopupMenu menu_;
 };
 
 // A choice parameter under a small label. Choices that fit side by side are

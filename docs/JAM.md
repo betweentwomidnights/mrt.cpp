@@ -60,6 +60,10 @@ Use **+** and **x** to add or remove up to four style rows. A new row starts at 
 
 The **sound** sliders set MRT3's style, audio and role guidance, its temperature and its top-k, and they change the accompaniment while it plays. Hosts can automate them. **Defaults** returns them to MRT3's recommended values. They need a darius server from release 0.2.0 or later.
 
+**Presets** sit at the top of the window. A preset holds what MRT3 plays: the style prompts and their weights, the role, and the sound sliders. It leaves routing, levels, extra delay and the checkpoint alone. **save** asks for a name, the arrows step through your presets, and clicking the name lists them. A `*` after the name means you have changed something since loading it. Presets are text files in `Documents/MRTIPlug2/Presets`, shared by both apps, so you can copy them to another computer or edit them by hand. In a DAW the host also saves the whole plug-in, prompts included, with the project and in its own presets.
+
+All of the sliders, the four style weights included, are host parameters, so a DAW can automate them or map them to MIDI controller knobs. The prompt text is not a parameter.
+
 **Dry** adjusts local guitar monitoring. Leave it at zero when using the interface's direct monitor. Start with **Extra delay** at 0 ms and try 40 ms if the missed output counter rises. With a session running, **Record** and **Finish take** save a time-aligned stereo WAV in `Music/MRTIPlug2Demo` (`Music/MRTIPlug2Embedded` for the embedded app). The monitor levels and extra delay affect listening independently of the recording mix. The app reconnects to the Spark after a stream interruption. The same take keeps recording your input, with gaps in the accompaniment until it returns.
 
 The audio callback exchanges timed PCM blocks with a worker. `mrt-jam-probe` exercises the same queues with synthetic audio and runs without an audio device. With the Visual Studio generator it is in `build-jam\Release`.
