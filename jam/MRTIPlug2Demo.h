@@ -10,10 +10,13 @@
 // One source builds two products. MRTIPlug2Demo connects to a darius server,
 // such as gary4local's. MRTIPlug2Embedded runs MRT3 in its own process and
 // downloads the models itself.
+// Hosts list the parameters in this order, so it follows the window from top
+// to bottom. State saved before state version 3 used another order, which
+// UnserializeState maps.
 enum Params {
-  kModel, kGuitarInput, kDelay, kDry, kWet, kRole, kStyleWeight,
-  kInputGain = kStyleWeight + mrtjam::maxStyles, kSource,
+  kModel, kGuitarInput, kRole, kDelay, kSource, kDry, kInputGain, kWet,
   kStyleGuidance, kAudioGuidance, kRoleGuidance, kTemperature, kTopK,
+  kStyleWeight, kStyleWeightEnd = kStyleWeight + mrtjam::maxStyles - 1,
 #if defined(MRT_JAM_EMBEDDED)
   kQuant, kDevice,
 #endif
@@ -31,6 +34,7 @@ public:
   bool SerializeState(iplug::IByteChunk& chunk) const override;
   int UnserializeState(const iplug::IByteChunk& chunk, int startPos) override;
   void OnRestoreState() override;
+  int unserializeOldParams(const iplug::IByteChunk& chunk, int startPos);
 #if defined(VST3_API)
   void GetBusName(iplug::ERoute direction, int busIdx, int nBuses, WDL_String& name) const override;
 #endif
