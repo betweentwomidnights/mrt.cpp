@@ -1,10 +1,15 @@
 #include "runtime.h"
+
 #include "cli.h"
 #include "gguf.h"
+#include "profile.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
@@ -52,12 +57,29 @@ void default_vulkan_matmul_tiles() {
     }
 }
 
+// GGML's Vulkan backend splits graphs under 1 GFLOP only every 100 nodes, so
+// the GPU idles while the CPU records most of a depth step (about 116 nodes).
+// Submitting every 20 nodes overlaps recording with execution: 19.1 -> 17.7 ms
+// of generation per frame on an RTX 5070 Laptop. An explicit setting wins.
+void default_vulkan_submit_size() {
+    if (std::getenv("GGML_VK_MAX_NODES_PER_SUBMIT")) return;
+#ifdef _WIN32
+    const int result = _putenv_s("GGML_VK_MAX_NODES_PER_SUBMIT", "20");
+#else
+    const int result = setenv("GGML_VK_MAX_NODES_PER_SUBMIT", "20", 0);
+#endif
+    if (result != 0) {
+        throw std::runtime_error("could not configure Vulkan submissions");
+    }
+}
+
 }  // namespace
 
 void load_backends() {
     static std::once_flag backends;
     std::call_once(backends, [] {
         default_vulkan_matmul_tiles();
+        default_vulkan_submit_size();
 #ifdef MRT_COLOCATED_BACKENDS
         // A host can load mrt-runtime.dll from outside the executable directory.
         static const wchar_t module_anchor = 0;
@@ -128,7 +150,72 @@ void Graph::allocate(ggml_gallocr_t allocator) {
     }
 }
 
+namespace {
+// MRT_PROFILE_OPS=1 runs each graph one node at a time and prints the time
+// per operation and shape at exit. It serializes the GPU, so only the shares
+// mean anything.
+struct OpProfile {
+    struct Entry { double ms = 0; long count = 0; };
+    std::map<std::string, Entry> entries;
+    std::mutex mutex;
+    ~OpProfile() {
+        std::vector<std::pair<std::string, Entry>> rows(entries.begin(), entries.end());
+        std::map<std::string, double> labels;
+        for (auto & [key, entry] : rows) labels[key.substr(0, key.find('|'))] += entry.ms;
+        std::sort(rows.begin(), rows.end(), [](auto & a, auto & b) { return a.second.ms > b.second.ms; });
+        for (auto & [label, ms] : labels) std::fprintf(stderr, "PROFILE %-24s %10.1f ms\n", label.c_str(), ms);
+        for (size_t i = 0; i < rows.size() && i < 200; ++i)
+            std::fprintf(stderr, "PROFILE %10.1f ms %8ld  %s\n", rows[i].second.ms, rows[i].second.count, rows[i].first.c_str());
+    }
+};
+
+bool profiling_ops() {
+    static const bool enabled = std::getenv("MRT_PROFILE_OPS") != nullptr;
+    return enabled;
+}
+
+std::string describe(const ggml_tensor * t) {
+    char text[256];
+    std::snprintf(text, sizeof(text), "%s %s [%lld %lld %lld %lld]", ggml_op_desc(t), ggml_type_name(t->type),
+                  (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
+    std::string result = text;
+    for (int i = 0; i < 2 && t->src[i]; ++i) {
+        std::snprintf(text, sizeof(text), " <- %s [%lld %lld %lld]", ggml_type_name(t->src[i]->type),
+                      (long long) t->src[i]->ne[0], (long long) t->src[i]->ne[1], (long long) t->src[i]->ne[2]);
+        result += text;
+    }
+    return result;
+}
+
+void compute_profiled(ggml_backend_t backend, ggml_cgraph * graph) {
+    static OpProfile profile;
+    const std::string label = profile_label;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * node = ggml_graph_node(graph, i);
+        if (node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+            node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) continue;
+        thread_local std::vector<uint8_t> arena(ggml_graph_overhead_custom(1, false) + ggml_tensor_overhead());
+        Context ctx(ggml_init({arena.size(), arena.data(), true}), ggml_free);
+        auto * single = ggml_new_graph_custom(ctx.get(), 1, false);
+        ggml_graph_add_node(single, node);
+        ggml_backend_synchronize(backend);
+        const auto begin = std::chrono::steady_clock::now();
+        if (ggml_backend_graph_compute(backend, single) != GGML_STATUS_SUCCESS) throw std::runtime_error("GGML node failed");
+        ggml_backend_synchronize(backend);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        std::lock_guard<std::mutex> lock(profile.mutex);
+        auto & entry = profile.entries[label + "|" + describe(node)];
+        entry.ms += ms;
+        ++entry.count;
+    }
+}
+}
+
 void Graph::compute(ggml_backend_t backend) {
+    if (profiling_ops()) {
+        compute_profiled(backend, graph);
+        return;
+    }
     const auto status = ggml_backend_graph_compute(backend, graph);
     if (status != GGML_STATUS_SUCCESS) {
         throw std::runtime_error(std::string("GGML graph failed: ") + ggml_status_to_string(status));
