@@ -23,7 +23,7 @@ Releases tagged `mrtiplug2-v<version>` on the [releases page](https://github.com
 
 `SHA256SUMS-mrtiplug2-windows` and `SHA256SUMS-mrtiplug2-macos` list the archives' checksums. On an RTX 5070 laptop, CUDA with Q4_K_M keeps up comfortably, at about 30 ms per 40 ms block at p95. Vulkan kept up on the same GPU through gary4local's darius as well ([benchmarks](BENCHMARKS.md)).
 
-**Apple Silicon can't jam in real time yet.** The Mac apps run, but on a fanless M4 MacBook Air one 40 ms block takes about 85 ms with Q4_K_M, so the accompaniment falls behind and the missed-block counter climbs. That holds for MRTIPlug2Embedded and for MRTIPlug2Demo against gary4local's darius on the same Mac. A Mac can still drive MRTIPlug2Demo against a darius server on a faster machine through an SSH tunnel; see [connect to a managed darius server](#connect-to-a-managed-darius-server).
+**Apple Silicon.** We only have a fanless M4 MacBook Air to test on. Real time is out of reach there for the moment: one 40 ms block takes about 85 ms with Q4_K_M, so the accompaniment falls behind and the missed-block counter climbs, in MRTIPlug2Embedded and in MRTIPlug2Demo against gary4local's darius on the same Mac. That matches upstream MRT3. Magenta's own [hardware table](https://github.com/magenta/magenta-realtime#hardware-requirements) needs a Pro or Max chip to stream MRT3 in real time, and lists no Air that can. We haven't been able to try darius on those chips yet. A Mac can still drive MRTIPlug2Demo against a darius server on a faster machine through an SSH tunnel; see [connect to a managed darius server](#connect-to-a-managed-darius-server).
 
 ## MRTIPlug2Embedded
 

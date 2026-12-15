@@ -18,7 +18,7 @@ this is mostly designed for downstream usage in [gary4local](https://github.com/
 
 ## runtime packages
 
-each [release](https://github.com/betweentwomidnights/mrt.cpp/releases) carries `darius-server` and the C ABI runtime for Windows (CUDA or Vulkan), Linux x64 and arm64 (Vulkan) and Apple Silicon (Metal). gary4local installs these for you. on Apple Silicon, darius is for offline renders for now: an M4 MacBook Air renders at about 1.3 times the audio's length, and live jamming doesn't keep up yet.
+each [release](https://github.com/betweentwomidnights/mrt.cpp/releases) carries `darius-server` and the C ABI runtime for Windows (CUDA or Vulkan), Linux x64 and arm64 (Vulkan) and Apple Silicon (Metal). gary4local installs these for you. on Apple Silicon we only have a fanless M4 MacBook Air to test on. it renders at about 1.3 times the audio's length, but live jamming doesn't keep up there, just as upstream MRT3 needs a Pro or Max chip to stream in real time ([hardware table](https://github.com/magenta/magenta-realtime#hardware-requirements)). darius hasn't been tried on those chips yet.
 
 ## quickstart
 
