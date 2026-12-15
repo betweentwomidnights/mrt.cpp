@@ -8,6 +8,8 @@
 #include <cmath>
 #include <chrono>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -76,6 +78,26 @@ std::array<int32_t, audio_levels + 4> input_rows(const Conditioning & condition)
 
 }  // namespace
 
+struct FrameInputs {
+    Tensor * position = nullptr;
+    Tensor * slot = nullptr;
+    Tensor * previous = nullptr;
+    Tensor * distance_weights = nullptr;
+    Tensor * style_ids = nullptr;
+    Tensor * input_ids = nullptr;
+};
+
+// Once the window is full, the frame graph has the same shape every frame.
+// Building it once keeps every node address stable, which lets CUDA replay a
+// captured graph instead of launching each kernel and saves a rebuild per
+// frame. It lives in the shared allocator's buffer, so nothing else may
+// allocate there while it is cached.
+struct FrameGraph {
+    std::vector<uint8_t> arena = graph_arena();
+    Graph graph{arena};
+    FrameInputs inputs;
+};
+
 struct Model::Impl {
     Backend backend;
     Weights weights;
@@ -88,6 +110,12 @@ struct Model::Impl {
     std::array<Cache, frame_layers> cross_cache{};
     std::array<Cache, depth_layers> depth_cache{};
     std::array<std::unique_ptr<DepthGraph>, output_levels> depth_graphs;
+    std::unique_ptr<FrameGraph> steady_frame;
+    // The cache row each depth level writes. Separate tensors keep every index
+    // aligned, which Vulkan needs to fuse the key rotation with its write.
+    std::array<Tensor *, output_levels> depth_slots{};
+    // Each depth level's position, stored once instead of uploaded per step.
+    std::array<Tensor *, output_levels> depth_positions{};
     Tensor * temporal_hidden;
     Tensor * encoder_hidden;
     int32_t frame = 0;
@@ -102,7 +130,7 @@ struct Model::Impl {
           weights(backend.get(), path, "mrt3", 413, true),
           allocator(graph_allocator(backend.get())) {
         cpu = ggml_backend_dev_type(ggml_backend_get_device(backend.get())) == GGML_BACKEND_DEVICE_TYPE_CPU;
-        constexpr int tensors = (frame_layers * 3 + depth_layers) * 2 + 2;
+        constexpr int tensors = (frame_layers * 3 + depth_layers) * 2 + 2 + 2 * output_levels;
         state.reset(ggml_init({tensors * ggml_tensor_overhead(), nullptr, true}));
         auto allocate_cache = [&](auto & caches, int width, int window) {
             for (auto & cache : caches) {
@@ -116,9 +144,16 @@ struct Model::Impl {
         allocate_cache(depth_cache, depth_width, output_levels);
         temporal_hidden = ggml_new_tensor_1d(state.get(), GGML_TYPE_F32, frame_width);
         encoder_hidden = ggml_new_tensor_1d(state.get(), GGML_TYPE_F32, frame_width);
+        for (auto & slot : depth_slots) slot = ggml_new_tensor_1d(state.get(), GGML_TYPE_I64, 1);
+        for (auto & position : depth_positions) position = ggml_new_tensor_1d(state.get(), GGML_TYPE_I32, 1);
         state_buffer.reset(ggml_backend_alloc_ctx_tensors(state.get(), backend.get()));
         if (!state_buffer) {
             throw std::runtime_error("could not allocate the KV caches");
+        }
+        for (int32_t i = 0; i < output_levels; ++i) {
+            const int64_t slot = i;
+            ggml_backend_tensor_set(depth_slots[i], &slot, 0, sizeof(slot));
+            ggml_backend_tensor_set(depth_positions[i], &i, 0, sizeof(i));
         }
     }
 
@@ -157,13 +192,13 @@ struct Model::Impl {
 
     Tensor * rope(ggml_context * ctx, Tensor * x, Tensor * position, int heads) {
         x = ggml_reshape_3d(ctx, x, head_width, heads, 1);
-        x = ggml_rope_ext(ctx, x, position, nullptr, head_width, GGML_ROPE_TYPE_NEOX,
-                         0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        return ggml_reshape_1d(ctx, x, head_width * heads);
+        return ggml_rope_ext(ctx, x, position, nullptr, head_width, GGML_ROPE_TYPE_NEOX,
+                             0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
     }
 
+    // slot: I64 [1], the cache row this step writes. count: rows attended.
     Tensor * attention(Graph & g, Tensor * x, Tensor * source, Tensor * position,
-                       Cache & cache, int step, const std::string & name, bool sinks,
+                       Cache & cache, Tensor * slot, int count, const std::string & name, bool sinks,
                        Tensor * distance_weights = nullptr) {
         auto * ctx = g.ctx.get();
         const int width = x->ne[0];
@@ -176,17 +211,17 @@ struct Model::Impl {
 
         // Slot order after wrap does not affect attention. Each key already
         // carries its absolute position and retains the matching value slot.
-        const int slot = step % cache.key->ne[1];
-        const int count = std::min<int64_t>(static_cast<int64_t>(step) + 1, cache.key->ne[1]);
+        // A flat view between ROPE and SET_ROWS lets CUDA fuse the key write.
         auto store_and_read = [&](Tensor * entries, Tensor * row) {
-            auto * dst = ggml_view_1d(ctx, entries, width, slot * entries->nb[1]);
-            g.append(ggml_cpy(ctx, row, dst));
-            auto * history = ggml_view_2d(ctx, entries, width, count, entries->nb[1], 0);
+            row = ggml_view_2d(ctx, row, width, 1, width * ggml_element_size(row), 0);
+            auto * stored = ggml_set_rows(ctx, entries, row, slot);
+            g.append(stored);
+            auto * history = ggml_view_2d(ctx, stored, width, count, entries->nb[1], 0);
             return ggml_reshape_3d(ctx, history, head_width, heads, count);
         };
         k = ggml_permute(ctx, store_and_read(cache.key, k), 0, 2, 1, 3);
         v = ggml_cont(ctx, ggml_permute(ctx, store_and_read(cache.value, v), 1, 2, 0, 3));
-        q = ggml_permute(ctx, ggml_reshape_3d(ctx, q, head_width, heads, 1), 0, 2, 1, 3);
+        q = ggml_permute(ctx, q, 0, 2, 1, 3);
         auto * scores = ggml_mul_mat(ctx, k, q);
         auto * probs = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f / std::sqrt(head_width), 0.0f);
         if (sinks) {
@@ -218,7 +253,8 @@ struct Model::Impl {
         return ggml_add(ctx, x, rms(ctx, y, name + ".post_norm"));
     }
 
-    Tensor * encode_conditioning(Graph & g, Tensor * position, Tensor * style_ids, Tensor * input_ids) {
+    Tensor * encode_conditioning(Graph & g, Tensor * position, Tensor * slot, int count,
+                                 Tensor * style_ids, Tensor * input_ids) {
         auto * ctx = g.ctx.get();
         auto * style = ggml_get_rows(ctx, weight("style_embd.weight", 768, 12372), style_ids);
         style = affine(ctx, sum_embeddings(ctx, style), "style_proj", frame_width);
@@ -227,22 +263,23 @@ struct Model::Impl {
         auto * encoded = ggml_scale(ctx, ggml_add(ctx, style, input), 0.5f);
         for (int i = 0; i < frame_layers; ++i) {
             const auto name = "encoder.blk." + std::to_string(i);
-            encoded = attention(g, encoded, nullptr, position, encoder_cache[i], frame, name + ".self", true);
+            encoded = attention(g, encoded, nullptr, position, encoder_cache[i], slot, count, name + ".self", true);
             encoded = feed_forward(ctx, encoded, 8192, name + ".ffn");
         }
         return layer_norm(ctx, encoded, "encoder.norm");
     }
 
-    void decode_temporal(Graph & g, Tensor * encoded, Tensor * position, Tensor * previous,
-                         Tensor * distance_weights) {
+    void decode_temporal(Graph & g, Tensor * encoded, Tensor * position, Tensor * slot, int count,
+                         Tensor * previous, Tensor * distance_weights) {
         auto * ctx = g.ctx.get();
         auto * embedded = ggml_get_rows(ctx, weight("output_embd.weight", frame_width, output_vocab), previous);
         auto * temporal = ggml_scale(ctx, sum_embeddings(ctx, embedded), std::sqrt(frame_width) / output_levels);
         for (int i = 0; i < frame_layers; ++i) {
             const auto name = "temporal.blk." + std::to_string(i);
-            temporal = attention(g, temporal, nullptr, position, temporal_cache[i], frame,
+            temporal = attention(g, temporal, nullptr, position, temporal_cache[i], slot, count,
                                  name + ".self", true, distance_weights);
-            temporal = attention(g, temporal, encoded, position, cross_cache[i], frame, name + ".cross", true);
+            temporal = attention(g, temporal, encoded, position, cross_cache[i], slot, count,
+                                 name + ".cross", true);
             temporal = feed_forward(ctx, temporal, 8192, name + ".ffn");
         }
         g.append(ggml_cpy(ctx, temporal, temporal_hidden));
@@ -255,21 +292,44 @@ struct Model::Impl {
         ggml_backend_tensor_set(input_ids, input_indices.data(), 0, sizeof(input_indices));
     }
 
+    FrameInputs build_frame(Graph & g, bool split, int history) {
+        FrameInputs in;
+        in.position = g.input(1);
+        in.slot = g.input(1, GGML_TYPE_I64);
+        in.previous = g.input(output_levels);
+        in.distance_weights = g.input(history, GGML_TYPE_F32);
+        auto * encoded = encoder_hidden;
+        if (!split) {
+            in.style_ids = g.input(style_levels);
+            in.input_ids = g.input(audio_levels + 4);
+            encoded = encode_conditioning(g, in.position, in.slot, history, in.style_ids, in.input_ids);
+        }
+        decode_temporal(g, encoded, in.position, in.slot, history, in.previous, in.distance_weights);
+        return in;
+    }
+
     void begin_frame(const Conditioning & condition, FrameTiming * timing, bool split) {
         if (level != output_levels || frame == std::numeric_limits<int32_t>::max()) {
             throw std::logic_error("could not advance MRT3 frame");
         }
         auto start = Clock::now();
+        const int64_t slot = frame % frame_window;
+        const int history = std::min(frame + 1, frame_window);
         if (split) {
+            // The split path reuses the shared allocator, which moves the
+            // cached frame graph's tensors.
+            steady_frame.reset();
             ProfileRange profile("mrt.encoder");
             Graph encoder_graph(arena);
             auto * position = encoder_graph.input(1);
+            auto * slot_input = encoder_graph.input(1, GGML_TYPE_I64);
             auto * style_ids = encoder_graph.input(style_levels);
             auto * input_ids = encoder_graph.input(audio_levels + 4);
-            auto * encoded = encode_conditioning(encoder_graph, position, style_ids, input_ids);
+            auto * encoded = encode_conditioning(encoder_graph, position, slot_input, history, style_ids, input_ids);
             encoder_graph.append(ggml_cpy(encoder_graph.ctx.get(), encoded, encoder_hidden));
             encoder_graph.allocate(allocator.get());
             ggml_backend_tensor_set(position, &frame, 0, sizeof(frame));
+            ggml_backend_tensor_set(slot_input, &slot, 0, sizeof(slot));
             set_conditioning(style_ids, input_ids, condition);
             encoder_graph.compute(backend.get());
             if (timing) timing->encoder_ms = milliseconds(start);
@@ -277,32 +337,35 @@ struct Model::Impl {
         }
 
         ProfileRange profile(split ? "mrt.temporal" : "mrt.encoder_temporal");
-        Graph g(arena);
-        auto * position = g.input(1);
-        auto * previous = g.input(output_levels);
-        const int history = std::min(frame + 1, frame_window);
-        auto * distance_weights = g.input(history, GGML_TYPE_F32);
-        Tensor * style_ids = nullptr;
-        Tensor * input_ids = nullptr;
-        auto * encoded = encoder_hidden;
-        if (!split) {
-            style_ids = g.input(style_levels);
-            input_ids = g.input(audio_levels + 4);
-            encoded = encode_conditioning(g, position, style_ids, input_ids);
+        Graph * graph = nullptr;
+        FrameInputs in;
+        std::optional<Graph> transient;
+        if (!split && history == frame_window) {
+            if (!steady_frame) {
+                steady_frame = std::make_unique<FrameGraph>();
+                steady_frame->inputs = build_frame(steady_frame->graph, false, history);
+                steady_frame->graph.allocate(allocator.get());
+            }
+            graph = &steady_frame->graph;
+            in = steady_frame->inputs;
+        } else {
+            transient.emplace(arena);
+            in = build_frame(*transient, split, history);
+            transient->allocate(allocator.get());
+            graph = &*transient;
         }
-        decode_temporal(g, encoded, position, previous, distance_weights);
-        g.allocate(allocator.get());
-        ggml_backend_tensor_set(position, &frame, 0, sizeof(frame));
-        if (!split) set_conditioning(style_ids, input_ids, condition);
-        ggml_backend_tensor_set(previous, last.data(), 0, sizeof(last));
+        ggml_backend_tensor_set(in.position, &frame, 0, sizeof(frame));
+        ggml_backend_tensor_set(in.slot, &slot, 0, sizeof(slot));
+        if (!split) set_conditioning(in.style_ids, in.input_ids, condition);
+        ggml_backend_tensor_set(in.previous, last.data(), 0, sizeof(last));
         std::array<float, frame_window> keep{};
-        for (int slot = 0; slot < history; ++slot) {
-            const int age = (frame % frame_window - slot + frame_window) % frame_window;
+        for (int row = 0; row < history; ++row) {
+            const int age = (frame % frame_window - row + frame_window) % frame_window;
             const float decay = std::pow(temporal_dropout_alpha, static_cast<float>(age));
-            keep[slot] = 1.0f - std::max(0.0f, temporal_dropout_rate - decay);
+            keep[row] = 1.0f - std::max(0.0f, temporal_dropout_rate - decay);
         }
-        ggml_backend_tensor_set(distance_weights, keep.data(), 0, history * sizeof(float));
-        g.compute(backend.get());
+        ggml_backend_tensor_set(in.distance_weights, keep.data(), 0, history * sizeof(float));
+        graph->compute(backend.get());
         if (timing) {
             (split ? timing->temporal_ms : timing->encoder_temporal_ms) = milliseconds(start);
         }
@@ -315,7 +378,7 @@ struct Model::Impl {
         auto depth = std::make_unique<DepthGraph>(backend.get());
         auto & g = depth->graph;
         auto * ctx = g.ctx.get();
-        depth->position = g.input(1);
+        depth->position = depth_positions[step];
         auto * x = temporal_hidden;
         if (step > 0) {
             depth->token = g.input(1);
@@ -325,7 +388,8 @@ struct Model::Impl {
         x = affine(ctx, x, "depth.input_proj", depth_width);
         for (int i = 0; i < depth_layers; ++i) {
             const auto name = "depth.blk." + std::to_string(i);
-            x = attention(g, x, nullptr, depth->position, depth_cache[i], step, name + ".self", false);
+            x = attention(g, x, nullptr, depth->position, depth_cache[i], depth_slots[step], step + 1,
+                          name + ".self", false);
             x = feed_forward(ctx, x, 4096, name + ".ffn");
         }
         x = layer_norm(ctx, x, "depth.norm");
@@ -349,8 +413,6 @@ struct Model::Impl {
         }
         auto & depth = depth_graphs[level];
         if (!depth) depth = build_depth_graph(level);
-        const int32_t position_value = level;
-        ggml_backend_tensor_set(depth->position, &position_value, 0, sizeof(position_value));
         if (depth->token) {
             ggml_backend_tensor_set(depth->token, &depth_input, 0, sizeof(depth_input));
         }
