@@ -14,8 +14,10 @@ binaries in a zip cannot be stapled, so Gatekeeper checks the ticket online.
 libmrt-<ggml commit>-ggml*, for the MRTIPlug2Embedded plug-in. Its archive is
 darius-<version>-macos-arm64-plugin.zip and is not notarized: it is an input
 to ci/package-jam.py, which signs and notarizes the bundles it goes into.
+--release builds it as a release, from a clean tree and without -dev, when
+the tag being released is an app's (mrtiplug2-v<version>) rather than darius's.
 
-Usage: python3 ci/package-macos.py --build-dir build-dist-macos --output-dir dist [--tag v0.3.0] [--private-ggml]
+Usage: python3 ci/package-macos.py --build-dir build-dist-macos --output-dir dist [--tag v0.3.0 | --release] [--private-ggml]
 """
 
 import argparse
@@ -151,6 +153,8 @@ def main():
     parser.add_argument('--build-dir', required=True, type=Path)
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--tag')
+    parser.add_argument('--release', action='store_true',
+                        help='package as a release without checking a darius tag (for an app release)')
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--require-signing', action='store_true')
     parser.add_argument('--allow-no-metal', action='store_true',
@@ -158,6 +162,7 @@ def main():
     parser.add_argument('--private-ggml', action='store_true',
                         help='name the GGML dylibs libmrt-<ggml commit>-ggml* (for plug-ins)')
     args = parser.parse_args()
+    release = bool(args.tag) or args.release
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('Apple Silicon macOS is required')
 
@@ -172,7 +177,7 @@ def main():
 
     dirty = bool(output('git', '-C', ROOT, 'status', '--porcelain'))
     license_path = ROOT / 'LICENSE'
-    if args.tag and (dirty or not license_path.is_file()):
+    if release and (dirty or not license_path.is_file()):
         parser.error('tagged packages require a clean tree and the project LICENSE')
     build = args.build_dir.resolve()
     destination = args.output_dir.resolve()
@@ -209,7 +214,7 @@ def main():
         raise RuntimeError(f'the build names its GGML libraries lib{prefix}ggml*, which --private-ggml does not expect')
     ggml_name = re.compile(r'lib' + re.escape(prefix) + r'ggml[-a-z]*\.\d+\.dylib')
     name = (f'darius-{version}-macos-arm64' + ('-plugin' if args.private_ggml else '') +
-            ('' if args.tag else '-dev') + '.zip')
+            ('' if release else '-dev') + '.zip')
     archive = destination / name
     sums = destination / 'SHA256SUMS-macos'
     if archive.exists() or sums.exists():
@@ -269,7 +274,7 @@ def main():
             'service': 'darius', 'version': version, 'platform': 'macos-arm64',
             'commit': output('git', '-C', ROOT, 'rev-parse', 'HEAD'),
             'ggml_commit': output('git', '-C', ROOT / 'ggml', 'rev-parse', 'HEAD'),
-            'dirty': dirty or not args.tag, 'backends': ['metal', 'cpu'], 'tests_run': True,
+            'dirty': dirty or not release, 'backends': ['metal', 'cpu'], 'tests_run': True,
             'ggml_library_prefix': prefix,
             'macos_deployment_target': DEPLOYMENT_TARGET, 'xcode': xcode, 'signed': bool(identity),
             'built_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
