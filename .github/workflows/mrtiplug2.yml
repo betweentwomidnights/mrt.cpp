@@ -1,10 +1,13 @@
 name: MRTIPlug2 apps
 
 # Builds MRTIPlug2Demo (connects to a darius server, such as gary4local's) and
-# MRTIPlug2Embedded (runs MRT3 in its own process, downloads its models) for
-# Windows and Apple Silicon. MRTIPlug2Embedded ships the darius runtime pinned
-# in ci/package-jam.py. On macOS both are signed and notarized when the
-# Developer ID and notary secrets are available, as darius's macOS build is.
+# MRTIPlug2Embedded (runs MRT3 itself, downloads its models), each as an app
+# and a VST3, for Windows and Apple Silicon. MRTIPlug2Embedded ships the darius
+# runtime built here from the same commit with MRT_PRIVATE_GGML, so its GGML
+# libraries can't collide with another plug-in's inside a DAW; darius's own
+# releases keep the plain names gary4local expects. On macOS everything is
+# signed and notarized when the Developer ID and notary secrets are available,
+# as darius's macOS build is.
 #
 # The apps release on their own tags, mrtiplug2-v<version>, so a darius
 # release (v<version>) and an app release never build each other. A published
@@ -31,8 +34,15 @@ on:
     paths:
       - 'jam/**'
       - 'include/mrt/**'
+      - 'src/**'
+      - 'ggml'
+      - 'CMakeLists.txt'
       - 'ci/package-jam.py'
       - 'ci/jam-vst3-sdk.sh'
+      - 'ci/package-windows.ps1'
+      - 'ci/package-macos.py'
+      - 'ci/build-ggml-cuda.ps1'
+      - 'ci/windows-dependencies.ps1'
       - '.github/workflows/mrtiplug2.yml'
   release:
     types: [published]
@@ -44,25 +54,183 @@ env:
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
 
 jobs:
-  windows:
-    name: windows-x64 apps
+  # The plug-in runtime's ggml-cuda, named mrt-<ggml commit>-ggml-cuda.dll.
+  # Compiling it takes over an hour, and the result depends only on what
+  # `ci/build-ggml-cuda.ps1 -PrivateGgml -PrintKey` names, so the first run for
+  # a key keeps its build as an attested artifact and later runs reuse it, as
+  # release-windows.yml does for darius's own ggml-cuda.
+  ggml-cuda:
+    name: windows-x64 private ggml-cuda
     if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'mrtiplug2-v')
-    # Not windows-latest: the build is checked on Visual Studio 2022.
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 240
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      CUDA_TOOLKIT_VERSION: 12.8.1
+    outputs:
+      artifact: ${{ steps.find.outputs.artifact }}
+      run-id: ${{ steps.find.outputs.run-id }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG || github.ref }}
-      - name: Fetch iPlug2 and the VST3 SDK
+      - name: Fetch ggml
+        run: git submodule update --init --recursive ggml
+      # Only this repository's runs count, and the windows job checks the
+      # attestation of what it downloads.
+      - name: Look for an existing build
+        id: find
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          $key = ./ci/build-ggml-cuda.ps1 -PrivateGgml -PrintKey
+          if ($LASTEXITCODE -ne 0 -or -not $key) { throw "could not compute the ggml-cuda key" }
+          $artifact = "ggml-cuda-$key"
+          $found = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "could not list artifacts" }
+          $match = $found.artifacts |
+            Where-Object { -not $_.expired -and "$($_.workflow_run.head_repository_id)" -eq $env:REPOSITORY_ID } |
+            Sort-Object created_at -Descending | Select-Object -First 1
+          if ($match) {
+            $runId = "$($match.workflow_run.id)"
+            Write-Host "reusing $artifact from run $runId"
+            "found=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "no build of $artifact to reuse; compiling"
+            $runId = $env:GITHUB_RUN_ID
+          }
+          "artifact=$artifact" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "run-id=$runId" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Cache CUDA toolkit
+        if: steps.find.outputs.found != 'true'
+        id: cache-cuda
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA
+          key: cuda-${{ env.CUDA_TOOLKIT_VERSION }}-windows-2022
+      - name: Install CUDA toolkit
+        if: steps.find.outputs.found != 'true' && steps.cache-cuda.outputs.cache-hit != 'true'
+        uses: Jimver/cuda-toolkit@v0.2.30
+        with:
+          cuda: ${{ env.CUDA_TOOLKIT_VERSION }}
+      - name: Point at the CUDA toolkit
+        if: steps.find.outputs.found != 'true'
+        shell: pwsh
+        run: |
+          $cuda = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          "CUDA_PATH=$cuda" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cuda\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Compile ggml-cuda
+        if: steps.find.outputs.found != 'true'
+        shell: pwsh
+        # Outside the checkout: the nested build tree can exceed MSBuild's path limit.
+        run: ./ci/build-ggml-cuda.ps1 -PrivateGgml -BuildDir "$env:RUNNER_TEMP/ggml-cuda-build" -OutDir ggml-cuda-bundle
+      - name: Attest the build
+        if: steps.find.outputs.found != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'ggml-cuda-bundle/*.dll'
+      - name: Keep the build
+        if: steps.find.outputs.found != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.find.outputs.artifact }}
+          path: ggml-cuda-bundle/
+          retention-days: 90
+          if-no-files-found: error
+
+  windows:
+    name: windows-x64 apps
+    needs: ggml-cuda
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'mrtiplug2-v')
+    # Not windows-latest: the build is checked on Visual Studio 2022, as darius's is.
+    runs-on: windows-2022
+    timeout-minutes: 120
+    permissions:
+      actions: read
+      contents: read
+    env:
+      VULKAN_VERSION: 1.4.350.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG || github.ref }}
+      - name: Fetch ggml, iPlug2 and the VST3 SDK
         shell: bash
         run: |
+          git submodule update --init --recursive ggml
           git submodule update --init --depth 1 jam/vendor/iPlug2
           ci/jam-vst3-sdk.sh
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build both apps
+      - name: Fetch ggml-cuda
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.ggml-cuda.outputs.artifact }}
+          path: ${{ runner.temp }}/ggml-cuda-bundle
+          run-id: ${{ needs.ggml-cuda.outputs.run-id }}
+          github-token: ${{ github.token }}
+      # A build kept by another run must come from this workflow in this
+      # repository. One compiled earlier in this run needs no such proof.
+      - name: Check where ggml-cuda came from
+        if: needs.ggml-cuda.outputs.run-id != github.run_id
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dlls = @(Get-ChildItem "$env:RUNNER_TEMP/ggml-cuda-bundle" -Filter *.dll)
+          if (!($dlls.Name -like 'mrt-*-ggml-cuda.dll')) { throw 'The ggml-cuda bundle has no private ggml-cuda to verify' }
+          foreach ($dll in $dlls) {
+            gh attestation verify $dll.FullName --repo $env:GITHUB_REPOSITORY `
+              --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/mrtiplug2.yml"
+            if ($LASTEXITCODE -ne 0) { throw "$($dll.Name) has no attestation from this repository's MRTIPlug2 workflow" }
+            Write-Host "Verified $($dll.Name)"
+          }
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Join-Path $env:RUNNER_TEMP 'vulkansdk.exe'
+          curl.exe -fsSL -o $setup "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK download failed' }
+          $run = Start-Process -FilePath $setup -WindowStyle Hidden -Wait -PassThru -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install'
+          if ($run.ExitCode -ne 0) { throw "Vulkan SDK installer failed with $($run.ExitCode)" }
+          $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk\Bin" >> $env:GITHUB_PATH
+      # The darius runtime the embedded app and plug-in ship, from this commit
+      # and configured as release-windows.yml does, plus MRT_PRIVATE_GGML.
+      - name: Build and package the plug-in runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $deps = Join-Path $env:RUNNER_TEMP 'mrt-deps'
+          $build = Join-Path $env:RUNNER_TEMP 'mrt-build'
+          ./ci/windows-dependencies.ps1 -Directory $deps
+          cmake -S . -B $build -G 'Visual Studio 17 2022' -A x64 `
+            -DMRT_CUDA=OFF -DMRT_VULKAN=ON -DMRT_BUILD_TESTS=ON -DMRT_MUSICCOCA=ON -DMRT_PRIVATE_GGML=ON `
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON `
+            "-DMRT_LITERT_INCLUDE_DIR=$deps/litert" "-DMRT_LITERT_LIBRARY=$deps/LiteRt.lib" `
+            "-DMRT_SENTENCEPIECE_INCLUDE_DIR=$deps/sentencepiece/src" `
+            "-DMRT_SENTENCEPIECE_LIBRARY=$deps/sentencepiece-build/src/Release/sentencepiece.lib"
+          cmake --build $build --config Release --parallel 4
+          Copy-Item -LiteralPath "$deps/libLiteRt.dll" -Destination "$build/bin/Release"
+          $version = 'v' + (& "$build/bin/Release/darius-server.exe" --version)
+          $runtime = Join-Path $env:RUNNER_TEMP 'plugin-runtime'
+          ./ci/package-windows.ps1 -Version $version -BuildDirectory $build -OutputDirectory $runtime `
+            -LiteRtDll "$deps/libLiteRt.dll" -LiteRtLicense "$deps/litert/LICENSE" `
+            -SentencePieceLicense "$deps/sentencepiece/LICENSE" `
+            -PrebuiltCuda "$env:RUNNER_TEMP/ggml-cuda-bundle" -Development:(!$env:RELEASE_TAG)
+          "PLUGIN_RUNTIME=$runtime" >> $env:GITHUB_ENV
+      - name: Build both products
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -77,7 +245,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $arguments = @('--build-dir', $env:JAM_BUILD, '--output-dir', 'dist-jam')
+          $arguments = @('--build-dir', $env:JAM_BUILD, '--runtime-dir', $env:PLUGIN_RUNTIME, '--output-dir', 'dist-jam')
           if ($env:RELEASE_TAG) { $arguments += @('--tag', $env:RELEASE_TAG) }
           python ci/package-jam.py @arguments
       - uses: actions/upload-artifact@v4
@@ -127,7 +295,7 @@ jobs:
     # Only a dispatch can choose the maintainer's Mac: anything a pull request
     # starts has no inputs and runs hosted.
     runs-on: ${{ inputs.macos_runner == 'self-hosted' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'macos-15' }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ inputs.macos_runner == 'self-hosted' && 180 || 120 }}
     env:
       SELF_HOSTED: ${{ inputs.macos_runner == 'self-hosted' }}
       # Whether the Developer ID and notary secrets exist, without exposing them to every step.
@@ -136,10 +304,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG || github.ref }}
-      - name: Fetch iPlug2 and the VST3 SDK
+      - name: Fetch ggml, iPlug2 and the VST3 SDK
         run: |
+          git submodule update --init --recursive ggml
           git submodule update --init --depth 1 jam/vendor/iPlug2
           ci/jam-vst3-sdk.sh
+      # A self-hosted Mac uses its own python3 and Ninja.
+      - uses: actions/setup-python@v5
+        if: env.SELF_HOSTED != 'true'
+        with:
+          python-version: '3.12'
       - name: Install build tools
         run: command -v ninja || brew install ninja
 
@@ -180,7 +354,17 @@ jobs:
             echo "SIGNING_KEYCHAIN=$keychain"
           } >> "$GITHUB_ENV"
 
-      - name: Build both apps
+      # The darius runtime the embedded app and plug-in ship, from this commit
+      # and built as macos-check.yml does, plus MRT_PRIVATE_GGML. Signed and
+      # notarized with the bundles it goes into.
+      - name: Build and package the plug-in runtime
+        run: |
+          args=(--build-dir "$RUNNER_TEMP/mrt-build" --output-dir "$RUNNER_TEMP/plugin-runtime" --private-ggml)
+          [ "$SELF_HOSTED" = true ] || args+=(--allow-no-metal)
+          python3 ci/package-macos.py "${args[@]}"
+          echo "PLUGIN_RUNTIME=$RUNNER_TEMP/plugin-runtime" >> "$GITHUB_ENV"
+
+      - name: Build both products
         run: |
           build="$RUNNER_TEMP/jam"
           cmake -S jam -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -190,7 +374,7 @@ jobs:
       - name: Package, sign, notarize and check the bundled runtime
         run: |
           rm -rf dist-jam
-          args=(--build-dir "$JAM_BUILD" --output-dir dist-jam)
+          args=(--build-dir "$JAM_BUILD" --runtime-dir "$PLUGIN_RUNTIME" --output-dir dist-jam)
           [ "$HAVE_SIGNING" = true ] && args+=(--require-signing)
           if [ -n "$RELEASE_TAG" ]; then
             [ "$HAVE_SIGNING" = true ] || { echo "release apps must be signed and notarized"; exit 1; }

@@ -10,7 +10,12 @@ runtime; MRT_NOTARY_KEY (a .p8 path), MRT_NOTARY_KEY_ID and MRT_NOTARY_ISSUER
 notarize the zip. --require-signing refuses to run without all four. Bare
 binaries in a zip cannot be stapled, so Gatekeeper checks the ticket online.
 
-Usage: python3 ci/package-macos.py --build-dir build-dist-macos --output-dir dist [--tag v0.3.0]
+--private-ggml builds with MRT_PRIVATE_GGML, so every GGML dylib is named
+libmrt-<ggml commit>-ggml*, for the MRTIPlug2Embedded plug-in. Its archive is
+darius-<version>-macos-arm64-plugin.zip and is not notarized: it is an input
+to ci/package-jam.py, which signs and notarizes the bundles it goes into.
+
+Usage: python3 ci/package-macos.py --build-dir build-dist-macos --output-dir dist [--tag v0.3.0] [--private-ggml]
 """
 
 import argparse
@@ -150,6 +155,8 @@ def main():
     parser.add_argument('--require-signing', action='store_true')
     parser.add_argument('--allow-no-metal', action='store_true',
                         help='accept a host without a usable Metal device (CI virtual machines)')
+    parser.add_argument('--private-ggml', action='store_true',
+                        help='name the GGML dylibs libmrt-<ggml commit>-ggml* (for plug-ins)')
     args = parser.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('Apple Silicon macOS is required')
@@ -186,6 +193,7 @@ def main():
         '-DMRT_METAL=ON', '-DGGML_METAL_EMBED_LIBRARY=OFF', '-DGGML_METAL_PRECOMPILE_BF16=ON',
         f'-DGGML_METAL_MACOSX_VERSION_MIN={DEPLOYMENT_TARGET}',
         '-DMRT_CUDA=OFF', '-DMRT_VULKAN=OFF', '-DMRT_MUSICCOCA=ON', '-DMRT_BUILD_TESTS=ON',
+        f'-DMRT_PRIVATE_GGML={"ON" if args.private_ggml else "OFF"}',
         f'-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={binary}',
         f'-DMRT_LITERT_INCLUDE_DIR={lite}', f'-DMRT_LITERT_LIBRARY={litert}',
         f'-DMRT_SENTENCEPIECE_INCLUDE_DIR={spm / "src"}', f'-DMRT_SENTENCEPIECE_LIBRARY={static_spm}')
@@ -194,7 +202,14 @@ def main():
     version = 'v' + output(binary / 'darius-server', '--version')
     if args.tag and version != args.tag:
         raise RuntimeError(f'tag {args.tag} does not match runtime {version}')
-    name = f'darius-{version}-macos-arm64' + ('' if args.tag else '-dev') + '.zip'
+    cache = (build / 'CMakeCache.txt').read_text(encoding='utf-8')
+    prefix = re.search(r'^GGML_LIBRARY_PREFIX:STRING=(.*)$', cache, re.MULTILINE)
+    prefix = prefix.group(1) if prefix else ''
+    if bool(prefix) != args.private_ggml:
+        raise RuntimeError(f'the build names its GGML libraries lib{prefix}ggml*, which --private-ggml does not expect')
+    ggml_name = re.compile(r'lib' + re.escape(prefix) + r'ggml[-a-z]*\.\d+\.dylib')
+    name = (f'darius-{version}-macos-arm64' + ('-plugin' if args.private_ggml else '') +
+            ('' if args.tag else '-dev') + '.zip')
     archive = destination / name
     sums = destination / 'SHA256SUMS-macos'
     if archive.exists() or sums.exists():
@@ -209,14 +224,14 @@ def main():
         # Each GGML library under its soname (libggml-metal.1.dylib for GGML
         # 1.x), which is what the binaries import. On macOS that name is a
         # symlink to the fully versioned file; copy2 follows it.
-        for file in sorted(build.rglob('libggml*.dylib')):
-            if deps in file.parents or not re.fullmatch(r'libggml[-a-z]*\.\d+\.dylib', file.name):
+        for file in sorted(build.rglob(f'lib{prefix}ggml*.dylib')):
+            if deps in file.parents or not ggml_name.fullmatch(file.name):
                 continue
             if file.name in binaries:
                 raise RuntimeError(f'two builds of {file.name}')
             shutil.copy2(file, stage / file.name)
             binaries.append(file.name)
-        if not any(re.fullmatch(r'libggml-metal\.\d+\.dylib', name) for name in binaries):
+        if not any(re.fullmatch(r'lib' + re.escape(prefix) + r'ggml-metal\.\d+\.dylib', name) for name in binaries):
             raise RuntimeError('the Metal backend was not built')
         metallibs = ['default.metallib', 'default-bf16.metallib']
         if (binary / 'ggml-tensor.metallib').is_file():
@@ -255,13 +270,14 @@ def main():
             'commit': output('git', '-C', ROOT, 'rev-parse', 'HEAD'),
             'ggml_commit': output('git', '-C', ROOT / 'ggml', 'rev-parse', 'HEAD'),
             'dirty': dirty or not args.tag, 'backends': ['metal', 'cpu'], 'tests_run': True,
+            'ggml_library_prefix': prefix,
             'macos_deployment_target': DEPLOYMENT_TARGET, 'xcode': xcode, 'signed': bool(identity),
             'built_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         }
         (stage / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
         # Flat at the root, like the other platforms. ditto keeps signatures and modes.
         run('ditto', '-c', '-k', '--norsrc', stage, archive)
-    if identity and all(notary):
+    if identity and all(notary) and not args.private_ggml:
         notarize(archive, *notary)
     sums.write_text(f'{sha256(archive)}  {archive.name}\n', encoding='ascii')
     print(f'{archive.name}  {archive.stat().st_size // (1 << 20)} MB  {sha256(archive)}')

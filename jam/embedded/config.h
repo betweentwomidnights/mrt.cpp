@@ -1,8 +1,8 @@
 #pragma once
 #define PLUG_NAME "MRTIPlug2Embedded"
 #define PLUG_MFR "the collabage patch"
-#define PLUG_VERSION_HEX 0x00000600
-#define PLUG_VERSION_STR "0.6.0"
+#define PLUG_VERSION_HEX 0x00000700
+#define PLUG_VERSION_STR "0.7.0"
 #define PLUG_UNIQUE_ID 'MRem'
 #define PLUG_MFR_ID 'Tcpa'
 #define PLUG_URL_STR "https://github.com/betweentwomidnights/mrt.cpp"
@@ -10,12 +10,16 @@
 #define PLUG_COPYRIGHT_STR "Copyright 2026 The Collabage Patch"
 #define PLUG_CLASS_NAME MRTIPlug2Demo
 #define BUNDLE_NAME "MRTIPlug2Embedded"
-// The bundle ID, com.thecollabagepatch.app.MRTIPlug2Embedded, is used on macOS only.
+// The bundle ID, com.thecollabagepatch.<format>.MRTIPlug2Embedded, is used on macOS only.
 #define BUNDLE_MFR "thecollabagepatch"
 #define BUNDLE_DOMAIN "com"
 #define SHARED_RESOURCES_SUBPATH "MRTIPlug2Embedded"
-// The embedded product is an app only.
+// The plug-in adds a stereo sidechain bus, so MRT3 can follow another track.
+#if defined(VST3_API)
+#define PLUG_CHANNEL_IO "2.2-2"
+#else
 #define PLUG_CHANNEL_IO "2-2"
+#endif
 #define PLUG_LATENCY 0
 #define PLUG_TYPE 0
 #define PLUG_DOES_MIDI_IN 0

@@ -1,24 +1,38 @@
 """Package MRTIPlug2Demo and MRTIPlug2Embedded from a jam/ build.
 
 MRTIPlug2Demo is the app and VST3 that connect to a darius server, such as
-gary4local's. MRTIPlug2Embedded is an app that runs MRT3 in its own process,
-so it ships the darius C ABI runtime from the release pinned below; it
-downloads its models itself. Archives:
+gary4local's. MRTIPlug2Embedded is the app and VST3 that run MRT3 themselves,
+so they ship the darius C ABI runtime; they download their models
+themselves. A plug-in shares the host's process with every other plug-in, so
+the runtime they ship is built from this checkout with MRT_PRIVATE_GGML: its
+GGML libraries are named mrt-<ggml commit>-ggml*, never plain ggml*. Build it
+first with ci/package-windows.ps1 or ci/package-macos.py --private-ggml and
+pass that output folder as --runtime-dir. Archives, one per host format and
+GPU backend, as sa3.cpp's iPlug2 demo ships them:
 
-  Windows  MRTIPlug2Demo-<version>-windows-x64.zip
-           MRTIPlug2Embedded-<version>-windows-x64-vulkan.zip  (any Vulkan GPU)
-           MRTIPlug2Embedded-<version>-windows-x64-cuda.zip    (NVIDIA; CUDA runtime and Vulkan included)
-  macOS    MRTIPlug2Demo-<version>-macos-arm64.zip
-           MRTIPlug2Embedded-<version>-macos-arm64.zip
+  Windows  MRTIPlug2Demo-<version>-win-vst3.zip
+           MRTIPlug2Demo-<version>-win-standalone.zip
+           MRTIPlug2Embedded-<version>-win-vulkan-vst3.zip        (any Vulkan GPU)
+           MRTIPlug2Embedded-<version>-win-vulkan-standalone.zip
+           MRTIPlug2Embedded-<version>-win-cuda-vst3.zip          (NVIDIA; CUDA runtime and Vulkan included)
+           MRTIPlug2Embedded-<version>-win-cuda-standalone.zip
+  macOS    MRTIPlug2Demo-<version>-macos-arm64.zip                (app and VST3)
+           MRTIPlug2Embedded-<version>-macos-arm64.zip            (app and VST3)
 
-with SHA256SUMS-mrtiplug2-<platform>. On macOS, MRT_SIGN_IDENTITY (a Developer
-ID Application identity) signs every bundle with the hardened runtime, and
-MRT_NOTARY_KEY (a .p8 path), MRT_NOTARY_KEY_ID and MRT_NOTARY_ISSUER notarize
-and staple them. --require-signing refuses to run without all four. Without
-an identity the bundles are signed ad hoc, which runs only on the building Mac
-or after clearing quarantine.
+with SHA256SUMS-mrtiplug2-<platform>. Each archive holds the one thing to
+install or run, a README.txt and a licenses folder. A VST3 is self-contained:
+on Windows its runtime is in Contents/x86_64-win/runtime, on macOS in
+Contents/Resources/runtime, beside the module that loads it.
 
-Usage: python3 ci/package-jam.py --build-dir build-jam --output-dir dist-jam [--tag mrtiplug2-v0.6.0]
+On macOS, MRT_SIGN_IDENTITY (a Developer ID Application identity) signs every
+bundle with the hardened runtime, and MRT_NOTARY_KEY (a .p8 path),
+MRT_NOTARY_KEY_ID and MRT_NOTARY_ISSUER notarize and staple them.
+--require-signing refuses to run without all four. Without an identity the
+bundles are signed ad hoc, which runs only on the building Mac or after
+clearing quarantine.
+
+Usage: python3 ci/package-jam.py --build-dir build-jam --runtime-dir dist-plugin-runtime --output-dir dist-jam
+                                 [--tag mrtiplug2-v0.7.0]
 """
 
 import argparse
@@ -34,26 +48,17 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from urllib.request import urlopen
 
 
 ROOT = Path(__file__).resolve().parents[1]
 JAM = ROOT / 'jam'
 TAG_PREFIX = 'mrtiplug2-v'
-# The darius runtime MRTIPlug2Embedded ships. These are the archives and
-# checksums gary4local pins for the same release.
-RUNTIME = 'v0.4.0'
-RUNTIME_URL = f'https://github.com/betweentwomidnights/mrt.cpp/releases/download/{RUNTIME}/'
-ARCHIVES = {
-    'core': ('darius-v0.4.0-windows-x64-core.zip', '27b77fc2bbb97818e274f8a97029710299aaa07448726c3d91938b5659224e5e'),
-    'vulkan': ('darius-v0.4.0-windows-x64-vulkan.zip', '043c33fece88f16c70ed1c93192c4091caabefa9f12b59d3da37f82d17168aa6'),
-    'standalone': ('darius-v0.4.0-windows-x64-standalone.zip',
-                   'e22681ff8f955c42c6d9aa9a72620928ff2ab3a10b093e3c33189643c95c7cb8'),
-    'macos': ('darius-v0.4.0-macos-arm64.zip', '1c3eb6d2403790b6cec40829cd6ae564ed30609c448b620b51870a96e15ed908'),
-}
-# What the app needs from a runtime archive: libraries, Metal kernels and notices.
-# The darius tools and C headers stay out.
+# What the bundles need from a runtime archive: libraries, Metal kernels and
+# notices. The darius tools and C headers stay out.
 RUNTIME_FILE = re.compile(r'.*\.(dll|dylib|metallib)|LICENSE.*|THIRD_PARTY_NOTICES\.md|NVIDIA-CUDA-EULA\.txt|BUILD-INFO\.json')
+VST3_LICENSE = (JAM / 'vendor/iPlug2/Dependencies/IPlug/VST3_SDK/LICENSE.txt', 'LICENSE-VST3-SDK.txt')
+WINDOWS_VST3 = r'C:\Program Files\Common Files\VST3'
+MAC_VST3 = '~/Library/Audio/Plug-Ins/VST3'
 
 
 def run(*args, **kwargs):
@@ -82,20 +87,31 @@ def version():
     return found.pop()
 
 
-def fetch(cache, key):
-    """A pinned runtime archive, downloaded once into cache and checked every time."""
-    name, digest = ARCHIVES[key]
-    archive = cache / name
-    if not archive.exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        partial = archive.with_suffix('.download')
-        print(f'downloading {name}')
-        with urlopen(RUNTIME_URL + name, timeout=120) as reply, partial.open('wb') as stream:
-            shutil.copyfileobj(reply, stream, 1 << 20)
-        partial.replace(archive)
-    if sha256(archive) != digest:
-        raise RuntimeError(f'{archive} does not match its pinned SHA-256')
-    return archive
+def runtime_version():
+    """The darius version this checkout builds, which the bundled runtime must report."""
+    text = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
+    return 'v' + re.search(r'project\(mrt_cpp VERSION (\d+\.\d+\.\d+)', text).group(1)
+
+
+def runtime_archives(directory, pattern):
+    """The plug-in runtime archives in directory, checked against its SHA256SUMS."""
+    sums = {}
+    for name in ('SHA256SUMS', 'SHA256SUMS-macos'):
+        if (directory / name).is_file():
+            for line in (directory / name).read_text(encoding='ascii').splitlines():
+                digest, archive = line.split(maxsplit=1)
+                sums[archive.lstrip('*')] = digest
+    found = {}
+    for archive in sorted(directory.glob('darius-*.zip')):
+        match = re.fullmatch(pattern, archive.name)
+        if not match:
+            continue
+        if sums.get(archive.name) != sha256(archive):
+            raise RuntimeError(f'{archive} does not match the SHA256SUMS beside it')
+        if match.group('kind') in found:
+            raise RuntimeError(f'{directory} holds more than one {match.group("kind")} runtime archive')
+        found[match.group('kind')] = archive
+    return found
 
 
 def extract_runtime(archives, destination):
@@ -110,6 +126,25 @@ def extract_runtime(archives, destination):
                 mode = member.external_attr >> 16
                 if mode:
                     os.chmod(destination / name, mode & 0o777 | 0o200)
+
+
+def check_build_info(runtime, tag):
+    """The runtime must come from this checkout and name its GGML libraries privately."""
+    info = json.loads((runtime / 'BUILD-INFO.json').read_text(encoding='utf-8-sig'))
+    prefix = info.get('ggml_library_prefix', '')
+    head = output('git', '-C', ROOT, 'rev-parse', 'HEAD')
+    if info.get('commit') != head:
+        raise RuntimeError(f'the runtime was built from {info.get("commit")}, not this checkout ({head})')
+    if info.get('version') != runtime_version():
+        raise RuntimeError(f'the runtime is {info.get("version")}, but this checkout builds {runtime_version()}')
+    if not re.fullmatch(r'mrt-[0-9a-f]{8}-', prefix or ''):
+        raise RuntimeError(f'the runtime GGML prefix is {prefix!r}; build it with MRT_PRIVATE_GGML on a clean ggml')
+    if tag and info.get('dirty'):
+        raise RuntimeError('a release needs a runtime built from a clean tree')
+    for file in runtime.iterdir():
+        if re.match(r'(lib)?ggml', file.name):
+            raise RuntimeError(f'{file.name} has a plain GGML name, which another plug-in could share')
+    return prefix
 
 
 def load_runtime(library):
@@ -131,37 +166,35 @@ def check_runtime(library):
     # In a child process, so the library is not held open while the stage is
     # archived and deleted, and nothing from this process helps it load.
     found = output(sys.executable, '-I', __file__, '--load-runtime', library, cwd=library.parent.parent)
-    if found != RUNTIME:
-        raise RuntimeError(f'{library} is runtime {found}, expected {RUNTIME}')
+    if found != runtime_version():
+        raise RuntimeError(f'{library} is runtime {found}, expected {runtime_version()}')
     print(f'{library.name} {found} loads from {library.parent}')
 
 
 def notices(stage, *extra):
-    shutil.copy2(ROOT / 'LICENSE', stage / 'LICENSE.txt')
-    shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES.md', stage)
-    shutil.copy2(JAM / 'vendor/iPlug2/LICENSE.txt', stage / 'LICENSE-iPlug2.txt')
+    licenses = stage / 'licenses'
+    licenses.mkdir()
+    shutil.copy2(ROOT / 'LICENSE', licenses / 'LICENSE.txt')
+    shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES.md', licenses)
+    shutil.copy2(JAM / 'vendor/iPlug2/LICENSE.txt', licenses / 'LICENSE-iPlug2.txt')
     for source, name in extra:
-        shutil.copy2(source, stage / name)
+        shutil.copy2(source, licenses / name)
 
 
-def readme(stage, text):
-    (stage / 'README.txt').write_text(text.strip() + '\n\nhttps://github.com/betweentwomidnights/mrt.cpp/blob/main/docs/JAM.md\n',
-                                      encoding='utf-8', newline='\r\n' if os.name == 'nt' else '\n')
+def readme(stage, title, *paragraphs):
+    text = '\n\n'.join([title, *paragraphs, 'https://github.com/betweentwomidnights/mrt.cpp/blob/main/docs/JAM.md'])
+    (stage / 'README.txt').write_text(text + '\n', encoding='utf-8', newline='\r\n' if os.name == 'nt' else '\n')
 
 
-DEMO_README = '''
-MRTIPlug2Demo {version}
-
-live MRT3 accompaniment through a darius server, such as the one gary4local
-runs on port 8008. {vst3}
-'''
-EMBEDDED_README = '''
-MRTIPlug2Embedded {version}
-
-live MRT3 accompaniment that runs on this computer. click download in the app
-to fetch the models (about 2.6 GB with Q4_K_M) from Hugging Face into
-{models}. each file is checked against its pinned SHA-256.
-'''
+DEMO = 'live MRT3 accompaniment through a darius server, such as the one gary4local runs on port 8008.'
+EMBEDDED = 'live MRT3 accompaniment that runs on this computer.'
+MODELS = ('click download to fetch the models (about 2.6 GB with Q4_K_M) from Hugging Face into {models}. '
+          'each file is checked against its pinned SHA-256. the app and the plug-in share them.')
+ONE_INSTANCE = 'use one instance at a time: each loads its own copy of MRT3 onto the GPU.'
+FLAVORS = {
+    'vulkan': 'this build uses Vulkan, for any recent NVIDIA, AMD or Intel GPU.',
+    'cuda': 'this build uses CUDA for NVIDIA GPUs, and Vulkan for others. it carries the NVIDIA CUDA runtime.',
+}
 
 
 def zip_directory(stage, archive):
@@ -173,33 +206,67 @@ def zip_directory(stage, archive):
 
 def package_windows(args, version, temp):
     out = args.build_dir / 'out'
-    vst3 = out / 'MRTIPlug2Demo.vst3'
-    for required in (out / 'MRTIPlug2Demo.exe', out / 'MRTIPlug2Embedded.exe', vst3):
-        if not required.exists():
-            raise RuntimeError(f'{required} was not built')
+    built = {name: out / name for name in ('MRTIPlug2Demo.exe', 'MRTIPlug2Demo.vst3',
+                                           'MRTIPlug2Embedded.exe', 'MRTIPlug2Embedded.vst3')}
+    for path in built.values():
+        if not path.exists():
+            raise RuntimeError(f'{path} was not built')
+    runtimes = runtime_archives(args.runtime_dir, r'darius-v[\d.]+-windows-x64-plugin(-dev)?-(?P<kind>core|vulkan|standalone)\.zip')
+    if sorted(runtimes) != ['core', 'standalone', 'vulkan']:
+        raise RuntimeError(f'{args.runtime_dir} needs the plug-in core, vulkan and standalone runtime archives')
     archives = []
+    models = r'%LOCALAPPDATA%\MRTIPlug2Embedded\models'
 
-    stage = temp / 'MRTIPlug2Demo'
+    stage = temp / 'demo-vst3'
     stage.mkdir()
-    shutil.copy2(out / 'MRTIPlug2Demo.exe', stage)
-    shutil.copytree(vst3, stage / 'MRTIPlug2Demo.vst3')
-    notices(stage, (JAM / 'vendor/iPlug2/Dependencies/IPlug/VST3_SDK/LICENSE.txt', 'LICENSE-VST3-SDK.txt'))
-    readme(stage, DEMO_README.format(version=version, vst3='copy MRTIPlug2Demo.vst3 into C:\\Program Files\\Common Files\\VST3 for your DAW.'))
-    archives.append((stage, f'MRTIPlug2Demo-{version}-windows-x64.zip'))
+    shutil.copytree(built['MRTIPlug2Demo.vst3'], stage / 'MRTIPlug2Demo.vst3')
+    notices(stage, VST3_LICENSE)
+    readme(stage, f'MRTIPlug2Demo {version} VST3', DEMO,
+           f'copy MRTIPlug2Demo.vst3 into {WINDOWS_VST3}, rescan plug-ins in your DAW and run it at 48 kHz.')
+    archives.append((stage, f'MRTIPlug2Demo-{version}-win-vst3.zip'))
+
+    stage = temp / 'demo-standalone'
+    stage.mkdir()
+    shutil.copy2(built['MRTIPlug2Demo.exe'], stage)
+    notices(stage)
+    readme(stage, f'MRTIPlug2Demo {version}', DEMO,
+           'run MRTIPlug2Demo.exe, then choose your audio device at 48 kHz in File > Preferences.')
+    archives.append((stage, f'MRTIPlug2Demo-{version}-win-standalone.zip'))
 
     for flavor, sources in (('vulkan', ['core', 'vulkan']), ('cuda', ['standalone'])):
-        stage = temp / f'MRTIPlug2Embedded-{flavor}'
-        stage.mkdir()
-        shutil.copy2(out / 'MRTIPlug2Embedded.exe', stage)
-        runtime = stage / 'runtime'
-        extract_runtime([fetch(args.runtime_cache, key) for key in sources], runtime)
-        for name in ['mrt-runtime.dll', 'ggml-vulkan.dll'] + (['ggml-cuda.dll', 'cudart64_12.dll'] if flavor == 'cuda' else []):
+        runtime = temp / f'runtime-{flavor}'
+        extract_runtime([runtimes[key] for key in sources], runtime)
+        prefix = check_build_info(runtime, args.tag)
+        needed = ['mrt-runtime.dll', f'{prefix}ggml-vulkan.dll']
+        needed += [f'{prefix}ggml-cuda.dll', 'cudart64_12.dll'] if flavor == 'cuda' else []
+        for name in needed:
             if not (runtime / name).is_file():
                 raise RuntimeError(f'the {flavor} runtime has no {name}')
-        check_runtime(runtime / 'mrt-runtime.dll')
+        if flavor == 'vulkan' and any(runtime.glob('*ggml-cuda.dll')):
+            raise RuntimeError('the vulkan runtime carries ggml-cuda')
+
+        stage = temp / f'embedded-{flavor}-vst3'
+        stage.mkdir()
+        vst3 = stage / 'MRTIPlug2Embedded.vst3'
+        shutil.copytree(built['MRTIPlug2Embedded.vst3'], vst3)
+        shutil.copytree(runtime, vst3 / 'Contents/x86_64-win/runtime')
+        check_runtime(vst3 / 'Contents/x86_64-win/runtime/mrt-runtime.dll')
+        notices(stage, VST3_LICENSE)
+        readme(stage, f'MRTIPlug2Embedded {version} VST3', EMBEDDED, FLAVORS[flavor],
+               f'copy MRTIPlug2Embedded.vst3 into {WINDOWS_VST3}, rescan plug-ins in your DAW and run it at 48 kHz.',
+               MODELS.format(models=models), ONE_INSTANCE)
+        archives.append((stage, f'MRTIPlug2Embedded-{version}-win-{flavor}-vst3.zip'))
+
+        stage = temp / f'embedded-{flavor}-standalone'
+        stage.mkdir()
+        shutil.copy2(built['MRTIPlug2Embedded.exe'], stage)
+        shutil.copytree(runtime, stage / 'runtime')
+        check_runtime(stage / 'runtime/mrt-runtime.dll')
         notices(stage)
-        readme(stage, EMBEDDED_README.format(version=version, models='%LOCALAPPDATA%\\MRTIPlug2Embedded\\models'))
-        archives.append((stage, f'MRTIPlug2Embedded-{version}-windows-x64-{flavor}.zip'))
+        readme(stage, f'MRTIPlug2Embedded {version}', EMBEDDED, FLAVORS[flavor],
+               'keep MRTIPlug2Embedded.exe beside its runtime folder, run it, then choose your audio device '
+               'at 48 kHz in File > Preferences.', MODELS.format(models=models))
+        archives.append((stage, f'MRTIPlug2Embedded-{version}-win-{flavor}-standalone.zip'))
     return archives, 'windows'
 
 
@@ -232,71 +299,80 @@ def notarize(archive, key, key_id, issuer):
 
 def package_macos(args, version, temp):
     out = args.build_dir / 'out'
-    bundles = {name: out / name for name in ('MRTIPlug2Demo.app', 'MRTIPlug2Demo.vst3', 'MRTIPlug2Embedded.app')}
-    for bundle in bundles.values():
-        if not bundle.is_dir():
-            raise RuntimeError(f'{bundle} was not built')
+    names = ('MRTIPlug2Demo.app', 'MRTIPlug2Demo.vst3', 'MRTIPlug2Embedded.app', 'MRTIPlug2Embedded.vst3')
+    for name in names:
+        if not (out / name).is_dir():
+            raise RuntimeError(f'{out / name} was not built')
     identity = os.environ.get('MRT_SIGN_IDENTITY', '')
     notary = [os.environ.get(name, '') for name in ('MRT_NOTARY_KEY', 'MRT_NOTARY_KEY_ID', 'MRT_NOTARY_ISSUER')]
     entitlements = JAM / 'MRTIPlug2.entitlements'
+    runtimes = runtime_archives(args.runtime_dir, r'darius-v[\d.]+-macos-arm64-plugin(?P<kind>)(-dev)?\.zip')
+    if list(runtimes) != ['']:
+        raise RuntimeError(f'{args.runtime_dir} needs the plug-in macOS runtime archive')
+    runtime = temp / 'runtime'
+    extract_runtime([runtimes['']], runtime)
+    check_build_info(runtime, args.tag)
+    if not (runtime / 'libmrt-runtime.dylib').is_file() or not (runtime / 'default.metallib').is_file():
+        raise RuntimeError('the macOS runtime archive is missing libmrt-runtime.dylib or default.metallib')
 
     demo = temp / 'MRTIPlug2Demo'
     demo.mkdir()
     for name in ('MRTIPlug2Demo.app', 'MRTIPlug2Demo.vst3'):
-        run('ditto', bundles[name], demo / name)
-    notices(demo, (JAM / 'vendor/iPlug2/Dependencies/IPlug/VST3_SDK/LICENSE.txt', 'LICENSE-VST3-SDK.txt'))
-    readme(demo, DEMO_README.format(version=version, vst3='copy MRTIPlug2Demo.vst3 into ~/Library/Audio/Plug-Ins/VST3 for your DAW.'))
+        run('ditto', out / name, demo / name)
+    notices(demo, VST3_LICENSE)
+    readme(demo, f'MRTIPlug2Demo {version}', DEMO,
+           f'copy MRTIPlug2Demo.vst3 into {MAC_VST3} for your DAW and run it at 48 kHz, '
+           'or open MRTIPlug2Demo.app.')
 
     embedded = temp / 'MRTIPlug2Embedded'
     embedded.mkdir()
-    app = embedded / 'MRTIPlug2Embedded.app'
-    run('ditto', bundles['MRTIPlug2Embedded.app'], app)
-    runtime = temp / 'runtime'
-    extract_runtime([fetch(args.runtime_cache, 'macos')], runtime)
-    # The dylibs import each other through @loader_path, so they share
-    # Contents/Frameworks. GGML finds its Metal kernels in the app's Resources.
-    frameworks = app / 'Contents/Frameworks'
-    resources = app / 'Contents/Resources'
-    frameworks.mkdir(exist_ok=True)
-    (resources / 'runtime').mkdir(parents=True, exist_ok=True)
+    bundles = [embedded / 'MRTIPlug2Embedded.app', embedded / 'MRTIPlug2Embedded.vst3']
     libraries = []
-    for file in sorted(runtime.iterdir()):
-        if file.suffix == '.dylib':
-            shutil.copy2(file, frameworks)
-            libraries.append(frameworks / file.name)
-        elif file.suffix == '.metallib':
-            shutil.copy2(file, resources)
-        else:
-            shutil.copy2(file, resources / 'runtime')
-    if not (frameworks / 'libmrt-runtime.dylib').is_file() or not (resources / 'default.metallib').is_file():
-        raise RuntimeError('the macOS runtime archive is missing libmrt-runtime.dylib or default.metallib')
-    notices(embedded)
-    readme(embedded, EMBEDDED_README.format(version=version, models='~/Library/Application Support/MRTIPlug2Embedded/models'))
+    for bundle in bundles:
+        run('ditto', out / bundle.name, bundle)
+        # The dylibs import each other through @loader_path, and GGML finds its
+        # Metal kernels beside its own dylib, so the whole runtime shares one
+        # folder. In Resources, because codesign takes everything in
+        # Contents/Frameworks or Contents/MacOS for code, and a .metallib isn't.
+        target = bundle / 'Contents/Resources/runtime'
+        shutil.copytree(runtime, target)
+        libraries += sorted(target.glob('*.dylib'))
+    notices(embedded, VST3_LICENSE)
+    readme(embedded, f'MRTIPlug2Embedded {version}', EMBEDDED,
+           'it uses Metal and needs an Apple Silicon Mac with macOS 14 or later. a MacBook Air is too slow to '
+           'play in real time; Magenta lists the Pro and Max chips that can.',
+           f'copy MRTIPlug2Embedded.vst3 into {MAC_VST3} for your DAW and run it at 48 kHz, '
+           'or open MRTIPlug2Embedded.app.',
+           MODELS.format(models='~/Library/Application Support/MRTIPlug2Embedded/models'), ONE_INSTANCE)
 
     # Inside out: libraries, then each bundle.
     for library in libraries:
         sign(library, identity)
-    sign(app, identity, entitlements)
-    sign(demo / 'MRTIPlug2Demo.vst3', identity)
-    sign(demo / 'MRTIPlug2Demo.app', identity, entitlements)
-    for bundle in (app, demo / 'MRTIPlug2Demo.vst3', demo / 'MRTIPlug2Demo.app'):
+    apps = [embedded / 'MRTIPlug2Embedded.app', demo / 'MRTIPlug2Demo.app']
+    plugins = [embedded / 'MRTIPlug2Embedded.vst3', demo / 'MRTIPlug2Demo.vst3']
+    for bundle in apps:
+        sign(bundle, identity, entitlements)
+    for bundle in plugins:
+        sign(bundle, identity)
+    for bundle in apps + plugins:
         run('codesign', '--verify', '--deep', '--strict', '--verbose=2', bundle)
-    check_runtime(frameworks / 'libmrt-runtime.dylib')
+    for bundle in bundles:
+        check_runtime(bundle / 'Contents/Resources/runtime/libmrt-runtime.dylib')
 
     if identity and all(notary):
-        # Notarize both products in one submission, staple the tickets into
-        # the bundles, then archive the stapled bundles.
+        # Notarize all four bundles in one submission, staple the tickets into
+        # them, then archive the stapled bundles.
         submission = temp / 'notarize.zip'
         together = temp / 'notarize' / 'MRTIPlug2'
         together.mkdir(parents=True)
-        for bundle in (demo / 'MRTIPlug2Demo.app', demo / 'MRTIPlug2Demo.vst3', app):
+        for bundle in apps + plugins:
             run('ditto', bundle, together / bundle.name)
         run('ditto', '-c', '-k', '--keepParent', '--norsrc', together, submission)
         notarize(submission, *notary)
-        for bundle in (app, demo / 'MRTIPlug2Demo.app', demo / 'MRTIPlug2Demo.vst3'):
+        for bundle in apps + plugins:
             run('xcrun', 'stapler', 'staple', bundle)
             run('xcrun', 'stapler', 'validate', bundle)
-        for bundle in (app, demo / 'MRTIPlug2Demo.app'):
+        for bundle in apps:
             run('spctl', '--assess', '--type', 'execute', '--verbose=2', bundle)
     return [(demo, f'MRTIPlug2Demo-{version}-macos-arm64.zip'),
             (embedded, f'MRTIPlug2Embedded-{version}-macos-arm64.zip')], 'macos'
@@ -308,13 +384,14 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--build-dir', required=True, type=Path)
+    parser.add_argument('--runtime-dir', required=True, type=Path,
+                        help='the plug-in runtime archives and SHA256SUMS, built from this checkout')
     parser.add_argument('--output-dir', required=True, type=Path)
-    parser.add_argument('--runtime-cache', type=Path, help='where the pinned runtime archives are kept between runs')
     parser.add_argument('--tag', help=f'a release tag, {TAG_PREFIX}<version>')
     parser.add_argument('--require-signing', action='store_true')
     args = parser.parse_args()
     args.build_dir = args.build_dir.resolve()
-    args.runtime_cache = (args.runtime_cache or args.build_dir / 'runtime-archives').resolve()
+    args.runtime_dir = args.runtime_dir.resolve()
 
     mac = sys.platform == 'darwin'
     if not mac and os.name != 'nt':

@@ -233,12 +233,20 @@ struct LocalStream::Impl {
     // Load each GPU backend with its own folder on the dependency search path.
     // GGML then discovers the already loaded module beside mrt-runtime.dll. A
     // backend whose driver is missing fails to load, which only rules it out.
-    for (const char* name : {"ggml-cuda.dll", "ggml-vulkan.dll"}) {
-      const auto plugin = directory / name;
-      if (!std::filesystem::is_regular_file(plugin)) continue;
+    // The plug-in's runtime names them mrt-<ggml commit>-ggml-cuda.dll.
+    std::error_code ignoredError;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, ignoredError)) {
+      const auto name = entry.path().filename().wstring();
+      const bool backend = [&] {
+        for (const std::wstring suffix : {L"ggml-cuda.dll", L"ggml-vulkan.dll"})
+          if (name.size() >= suffix.size() && _wcsicmp(name.c_str() + name.size() - suffix.size(), suffix.c_str()) == 0)
+            return true;
+        return false;
+      }();
+      if (!backend || !entry.is_regular_file(ignoredError)) continue;
       auto library = std::make_unique<Library>();
       std::string ignored;
-      if (library->open(plugin, ignored)) acceleration.push_back(std::move(library));
+      if (library->open(entry.path(), ignored)) acceleration.push_back(std::move(library));
     }
 #endif
 
