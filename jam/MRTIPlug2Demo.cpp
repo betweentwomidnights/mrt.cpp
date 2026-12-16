@@ -329,9 +329,10 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
         publishStyles();
       }, "x", Button::Icon::none, 13.f), rowTag(row, kRemoveStyle))->SetTooltip("Remove this style from the mix");
     }
-    g->AttachControl(new Text(IRECT(), hostedPlugin ?
-        "needs a darius server, such as gary4local's. takes save to Music/" PLUG_NAME :
-        "audio devices in File > Preferences. takes save to Music/" PLUG_NAME, Label(11.f, TextFaint())), kFooter);
+    g->AttachControl(new Text(IRECT(), !hostedPlugin ? "audio devices in File > Preferences. takes save to Music/" PLUG_NAME :
+                                       embedded ? "MRT3 runs inside your DAW. takes save to Music/" PLUG_NAME :
+                                       "needs a darius server, such as gary4local's. takes save to Music/" PLUG_NAME,
+                              Label(11.f, TextFaint())), kFooter);
     g->EnableTooltips(true);
     updateStyleRows(*g);
   };
@@ -588,13 +589,17 @@ void MRTIPlug2Demo::OnReset() {
 
 std::filesystem::path MRTIPlug2Demo::runtimeDirectory() {
   // MRT_JAM_LOCAL_RUNTIME points either product at a runtime folder, such as
-  // a build tree. The embedded app otherwise uses the runtime it ships with:
-  // runtime\ beside the executable on Windows, Contents/Frameworks on macOS.
+  // a build tree. The embedded app and plug-in otherwise use the runtime they
+  // ship with: runtime\ beside the module on Windows (in a VST3, inside
+  // Contents\x86_64-win), Contents/Resources/runtime in a macOS bundle. On
+  // macOS the dylibs and Metal kernels share that folder, because GGML looks
+  // for its kernels beside its own dylib; in a plug-in, the main bundle is
+  // the host's.
   auto directory = localRuntimeDirectory();
   if (!directory.empty() || !embedded) return directory;
   try {
 #if defined(__APPLE__)
-    return moduleDirectory().parent_path() / "Frameworks";
+    return moduleDirectory().parent_path() / "Resources" / "runtime";
 #else
     return moduleDirectory() / "runtime";
 #endif

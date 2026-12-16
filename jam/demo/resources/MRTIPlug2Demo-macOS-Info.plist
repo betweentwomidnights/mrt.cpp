@@ -7,7 +7,7 @@
 	<key>CFBundleExecutable</key>
 	<string>MRTIPlug2Demo</string>
 	<key>CFBundleGetInfoString</key>
-	<string>MRTIPlug2Demo v0.6.0 Copyright 2026 the collabage patch</string>
+	<string>MRTIPlug2Demo v0.7.0 Copyright 2026 the collabage patch</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.thecollabagepatch.app.MRTIPlug2Demo</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -17,11 +17,11 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.6.0</string>
+	<string>0.7.0</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>0.6.0</string>
+	<string>0.7.0</string>
 	<key>CSResourcesFileMapped</key>
 	<true/>
 	<key>LSMinimumSystemVersion</key>

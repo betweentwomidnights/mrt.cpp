@@ -13,11 +13,16 @@
 # give ggml, CUDA graphs included. If either changes how ggml is configured,
 # make the same change here, which also changes the key.
 #
+# -PrivateGgml builds the ggml-cuda a MRT_PRIVATE_GGML build loads, named
+# mrt-<ggml commit>-ggml-cuda.dll, for the MRTIPlug2Embedded plug-in. Its key
+# differs, so the two builds are kept apart.
+#
 # Usage (CUDA_TOOLKIT_VERSION is the full toolkit version, like 12.8.1):
-#   ci\build-ggml-cuda.ps1 -PrintKey
-#   ci\build-ggml-cuda.ps1 [-BuildDir build-cuda] [-OutDir ggml-cuda-bundle] [-Jobs 4]
+#   ci\build-ggml-cuda.ps1 [-PrivateGgml] -PrintKey
+#   ci\build-ggml-cuda.ps1 [-PrivateGgml] [-BuildDir build-cuda] [-OutDir ggml-cuda-bundle] [-Jobs 4]
 param(
     [switch]$PrintKey,
+    [switch]$PrivateGgml,
     [string]$BuildDir = "build-cuda",
     [string]$OutDir = "ggml-cuda-bundle",
     [int]$Jobs = 4
@@ -56,6 +61,9 @@ $scriptText = (Get-Content $PSCommandPath -Raw).Replace("`r`n", "`n")
 $sha = [System.Security.Cryptography.SHA256]::Create()
 $scriptHash = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($scriptText)) | ForEach-Object { $_.ToString("x2") })
 $key = "$($ggmlCommit.Substring(0, 12))-cuda$env:CUDA_TOOLKIT_VERSION-msvc$toolset-$($scriptHash.Substring(0, 12))"
+# The same name CMakeLists.txt's MRT_PRIVATE_GGML gives the rest of ggml.
+$prefix = if ($PrivateGgml) { "mrt-$($ggmlCommit.Substring(0, 8))-" } else { '' }
+if ($PrivateGgml) { $key = "private-$key" }
 
 if ($PrintKey) {
     Write-Output $key
@@ -89,6 +97,7 @@ Invoke-Checked $cmake @(
     "-DGGML_CPU_ALL_VARIANTS=ON",
     "-DGGML_CUDA=ON",
     "-DGGML_CUDA_GRAPHS=ON",
+    "-DGGML_LIBRARY_PREFIX=$prefix",
     "-DGGML_BUILD_TESTS=OFF",
     "-DGGML_BUILD_EXAMPLES=OFF"
 )
@@ -97,7 +106,7 @@ Invoke-Checked $cmake @("--build", $BuildDir, "--config", "Release", "--target",
 $cudaMajor = ($env:CUDA_TOOLKIT_VERSION -split "\.")[0]
 if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
-Copy-Item (Join-Path $BuildDir "bin\Release\ggml-cuda.dll") $OutDir
+Copy-Item (Join-Path $BuildDir "bin\Release\${prefix}ggml-cuda.dll") $OutDir
 foreach ($name in "cudart64_$cudaMajor.dll", "cublas64_$cudaMajor.dll", "cublasLt64_$cudaMajor.dll") {
     Copy-Item (Join-Path $env:CUDA_PATH "bin\$name") $OutDir
 }
@@ -105,6 +114,7 @@ Copy-Item (Join-Path $env:CUDA_PATH "EULA.txt") (Join-Path $OutDir "NVIDIA-CUDA-
 
 $info = [ordered]@{
     key           = $key
+    library_prefix = $prefix
     ggml_commit   = $ggmlCommit
     cuda          = $env:CUDA_TOOLKIT_VERSION
     msvc_toolset  = $toolset

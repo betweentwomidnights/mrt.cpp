@@ -22,6 +22,44 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ggml/CMakeLists.txt")
 endif()
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+
+# A plug-in shares its process with the host and every other plug-in. Windows
+# hands a DLL already loaded under a name to the next module that imports that
+# name, and macOS does the same by install name, so a plug-in shipping plain
+# ggml* libraries can end up running another plug-in's ggml. MRT_PRIVATE_GGML
+# names them after the ggml commit instead (mrt-3957decb-ggml-base.dll), as
+# sa3.cpp's SA3_PRIVATE_GGML does. Off by default: darius releases keep the
+# plain names gary4local expects. ci/build-ggml-cuda.ps1 -PrivateGgml builds
+# a matching ggml-cuda.
+option(MRT_PRIVATE_GGML "Name ggml's shared libraries mrt-<ggml commit>-ggml* (for plug-ins)" OFF)
+if(MRT_PRIVATE_GGML)
+    if(DEFINED BUILD_SHARED_LIBS AND NOT BUILD_SHARED_LIBS)
+        message(FATAL_ERROR "MRT_PRIVATE_GGML names shared libraries; it cannot be used with a static ggml")
+    endif()
+    find_package(Git REQUIRED)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C ggml rev-parse --short=8 HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE _mrt_ggml_short
+        OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _mrt_git_result)
+    if(NOT _mrt_git_result EQUAL 0 OR NOT _mrt_ggml_short)
+        message(FATAL_ERROR "MRT_PRIVATE_GGML needs git to read the ggml commit")
+    endif()
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C ggml status --porcelain --untracked-files=no
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE _mrt_ggml_dirty
+        OUTPUT_STRIP_TRAILING_WHITESPACE)
+    set(_mrt_ggml_prefix "mrt-${_mrt_ggml_short}-")
+    if(_mrt_ggml_dirty)
+        # Local ggml edits are not the commit the name claims; keep them from matching a clean build.
+        set(_mrt_ggml_prefix "mrt-${_mrt_ggml_short}-dirty-")
+        message(WARNING "ggml has local changes; its libraries are named ${_mrt_ggml_prefix}ggml*")
+    endif()
+    set(GGML_LIBRARY_PREFIX "${_mrt_ggml_prefix}" CACHE STRING "prefix for ggml's shared library file names" FORCE)
+    set(MRT_COMPUTED_GGML_PREFIX "${_mrt_ggml_prefix}" CACHE INTERNAL "")
+    message(STATUS "MRT_PRIVATE_GGML: ggml libraries are named ${_mrt_ggml_prefix}ggml*")
+elseif(DEFINED MRT_COMPUTED_GGML_PREFIX AND GGML_LIBRARY_PREFIX STREQUAL MRT_COMPUTED_GGML_PREFIX)
+    # Switched back off: drop the name this option chose.
+    set(GGML_LIBRARY_PREFIX "" CACHE STRING "prefix for ggml's shared library file names" FORCE)
+    unset(MRT_COMPUTED_GGML_PREFIX CACHE)
+endif()
 add_subdirectory(ggml)
 if(MRT_VULKAN)
     # This GGML revision uses SPIR-V opcodes without including their header.

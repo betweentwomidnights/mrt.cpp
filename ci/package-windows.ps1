@@ -26,6 +26,16 @@ if (!$Development -and $dirty) { throw 'Release packages require a clean source 
 if (!$Development -and !(Test-Path -LiteralPath (Join-Path $root 'LICENSE'))) {
     throw 'The gary4local packaging contract requires the project LICENSE'
 }
+# A MRT_PRIVATE_GGML build names every ggml library with this prefix. Its
+# archives are named darius-<version>-windows-x64-plugin-*.zip, for the
+# MRTIPlug2Embedded plug-in, so they can't be mistaken for gary4local's.
+$prefix = (($cache | Select-String '^GGML_LIBRARY_PREFIX:STRING=(.*)$').Matches | Select-Object -First 1 |
+    ForEach-Object { $_.Groups[1].Value })
+if (!$prefix) { $prefix = '' }
+$privateGgml = [bool]$prefix
+if ($privateGgml -and !($cache -match '^MRT_PRIVATE_GGML:BOOL=ON$')) {
+    throw 'GGML_LIBRARY_PREFIX is set by hand; configure with MRT_PRIVATE_GGML=ON instead'
+}
 $required = @('GGML_BACKEND_DL','GGML_CPU_ALL_VARIANTS','MRT_VULKAN','MRT_MUSICCOCA','MRT_BUILD_TESTS')
 if (!$PrebuiltCuda) { $required += 'MRT_CUDA' }
 foreach ($option in $required) {
@@ -42,10 +52,10 @@ if ($PrebuiltCuda) {
     $cudaSource = (Resolve-Path -LiteralPath $PrebuiltCuda).Path
     $bundle = Get-Content -Raw -LiteralPath (Join-Path $cudaSource 'BUNDLE-INFO.json') | ConvertFrom-Json
     $env:CUDA_TOOLKIT_VERSION = $bundle.cuda
-    $expected = & (Join-Path $PSScriptRoot 'build-ggml-cuda.ps1') -PrintKey
+    $expected = & (Join-Path $PSScriptRoot 'build-ggml-cuda.ps1') -PrintKey -PrivateGgml:$privateGgml
     if ($LASTEXITCODE -ne 0 -or !$expected) { throw 'Could not compute the ggml-cuda key' }
     if ($bundle.key -ne $expected) { throw "The ggml-cuda bundle is $($bundle.key), but this checkout builds $expected" }
-    Copy-Item -LiteralPath (Join-Path $cudaSource 'ggml-cuda.dll') -Destination $bin -Force
+    Copy-Item -LiteralPath (Join-Path $cudaSource "${prefix}ggml-cuda.dll") -Destination $bin -Force
     $cudaEula = Join-Path $cudaSource 'NVIDIA-CUDA-EULA.txt'
 } else {
     $cudaSource = Join-Path $env:CUDA_PATH 'bin'
@@ -67,8 +77,8 @@ if ($PrebuiltCuda -and [int]($redistVersion -split '\.')[1] -lt [int]($bundle.ms
     # The runtime shipped must be at least as new as every compiler involved.
     throw "The ggml-cuda bundle needs a 14.$(($bundle.msvc_toolset -split '\.')[1]) VC runtime; this build ships $redistVersion"
 }
-$assets = @('darius-server.exe','mrt-generate.exe','mrt-musiccoca.exe','mrt-runtime.dll','ggml.dll','ggml-base.dll')
-$cpu = Get-ChildItem -LiteralPath $bin -Filter 'ggml-cpu-*.dll'
+$assets = @('darius-server.exe','mrt-generate.exe','mrt-musiccoca.exe','mrt-runtime.dll',"${prefix}ggml.dll","${prefix}ggml-base.dll")
+$cpu = Get-ChildItem -LiteralPath $bin -Filter "${prefix}ggml-cpu-*.dll"
 if (@($cpu).Count -lt 2) { throw 'The core package must include portable CPU variants' }
 $serverFiles = $assets | ForEach-Object { Get-Item -LiteralPath (Join-Path $bin $_) }
 $runtime = foreach ($dll in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','vcruntime140_threads.dll','vcomp140.dll')) {
@@ -103,6 +113,7 @@ $buildInfo = [ordered]@{
     service = 'darius'; version = $Version; commit = (git -C $root rev-parse HEAD)
     ggml_commit = (git -C (Join-Path $root 'ggml') rev-parse HEAD); dirty = ($dirty -or $Development.IsPresent)
     platform = 'windows-x64'; backends = @('cuda','vulkan'); vc_redist = $redistVersion; tests_run = $true
+    ggml_library_prefix = $prefix
     built_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
 }
 if ($PrebuiltCuda) {
@@ -114,15 +125,16 @@ if ($PrebuiltCuda) {
 }
 $buildInfo | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $core 'BUILD-INFO.json') -Encoding utf8
 
-$prefix = if ($Development) { "darius-$Version-windows-x64-dev" } else { "darius-$Version-windows-x64" }
+$flavor = if ($privateGgml) { '-plugin' } else { '' }
+$archivePrefix = if ($Development) { "darius-$Version-windows-x64$flavor-dev" } else { "darius-$Version-windows-x64$flavor" }
 $files = @()
 foreach ($name in @('core','cuda','vulkan','standalone')) {
-    $archive = Join-Path $out "$prefix-$name.zip"
+    $archive = Join-Path $out "$archivePrefix-$name.zip"
     if (Test-Path -LiteralPath $archive) { throw "Archive already exists at $archive" }
     $source = if ($name -eq 'core') { $core } elseif ($name -eq 'standalone') {
         $all = Join-Path $stage 'standalone'
         Copy-Item -LiteralPath $core -Destination $all -Recurse
-        Copy-Item -LiteralPath (Join-Path $bin 'ggml-cuda.dll'),(Join-Path $bin 'ggml-vulkan.dll') -Destination $all
+        Copy-Item -LiteralPath (Join-Path $bin "${prefix}ggml-cuda.dll"),(Join-Path $bin "${prefix}ggml-vulkan.dll") -Destination $all
         foreach ($dll in @('cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
             Copy-Item -LiteralPath (Join-Path $cudaSource $dll) -Destination $all
         }
@@ -131,7 +143,7 @@ foreach ($name in @('core','cuda','vulkan','standalone')) {
     } else {
         $backend = Join-Path $stage $name
         New-Item -ItemType Directory $backend | Out-Null
-        Copy-Item -LiteralPath (Join-Path $bin "ggml-$name.dll") -Destination $backend
+        Copy-Item -LiteralPath (Join-Path $bin "${prefix}ggml-$name.dll") -Destination $backend
         $backend
     }
     [IO.Compression.ZipFile]::CreateFromDirectory($source, $archive)
