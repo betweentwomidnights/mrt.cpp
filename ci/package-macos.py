@@ -224,7 +224,7 @@ def main():
         # Each GGML library under its soname (libggml-metal.1.dylib for GGML
         # 1.x), which is what the binaries import. On macOS that name is a
         # symlink to the fully versioned file; copy2 follows it.
-        for file in sorted(build.rglob('libggml*.dylib')):
+        for file in sorted(build.rglob(f'lib{prefix}ggml*.dylib')):
             if deps in file.parents or not ggml_name.fullmatch(file.name):
                 continue
             if file.name in binaries:
