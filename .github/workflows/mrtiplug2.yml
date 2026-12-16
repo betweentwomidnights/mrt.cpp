@@ -361,6 +361,8 @@ jobs:
         run: |
           args=(--build-dir "$RUNNER_TEMP/mrt-build" --output-dir "$RUNNER_TEMP/plugin-runtime" --private-ggml)
           [ "$SELF_HOSTED" = true ] || args+=(--allow-no-metal)
+          # A release runtime comes from a clean tree; --tag would check darius's own tag.
+          [ -z "$RELEASE_TAG" ] || args+=(--release)
           python3 ci/package-macos.py "${args[@]}"
           echo "PLUGIN_RUNTIME=$RUNNER_TEMP/plugin-runtime" >> "$GITHUB_ENV"
 
