@@ -41,6 +41,66 @@ Add `--outtype f16` or `--outtype q8_0` to the transformer converter for smaller
 
 Prebuilt Q4_K_M, Q8_0 and codec GGUFs are on [Hugging Face](https://huggingface.co/thepatch/Magenta-RealTime-3-GGUF). The official model terms and weights are available from [Google DeepMind's model card](https://github.com/magenta/magenta-realtime/blob/v3.0.0/MODEL-MRT3.md).
 
+### MRT2
+
+`tools/convert-mrt2.py` converts either Magenta RealTime 2 checkpoint, `mrt2_base` or `mrt2_small`, with the same `--outtype` choices.
+
+```sh
+revision=010aa0dcb0dfd27b24f0ad07b4dad63e8f9521cc
+curl --fail --location --output models/mrt2_base.safetensors \
+  "https://huggingface.co/google/magenta-realtime-2/resolve/$revision/checkpoints/mrt2_base.safetensors?download=true"
+echo '60f3e813d9da4a41a166c734a3074e6d54254c2fc14b0817bad6b8d25cddc044  models/mrt2_base.safetensors' | sha256sum -c
+python tools/convert-mrt2.py models/mrt2_base.safetensors models/magenta-realtime-2-base-Q8_0.gguf --outtype q8_0
+```
+
+The SHA-256 of `mrt2_small.safetensors` is `5dd1cbc7c606c512c21de0bcb04d4818bf0a3b873d7cbb9d1556d67d3b034de3`. MRT2 and MRT3 share one SpectroStream decoder, so `spectrostream-mrt3-F32.gguf` works for both. See [what quantization costs](BENCHMARKS.md#quantization) before choosing a type.
+
+## generate with MRT2
+
+MRT3 accompanies input audio. MRT2 plays on its own, from a style, notes, drums on or off, or audio to continue.
+
+```sh
+build-cuda/bin/mrt-generate --generate models/magenta-realtime-2-base-Q8_0.gguf \
+  models/spectrostream-mrt3-F32.gguf funk.wav --seconds 30 \
+  --backend cuda --musiccoca "$musiccoca" --prompt "disco funk with slap bass" --seed 1
+```
+
+| Option | Meaning |
+|---|---|
+| `--seconds S` | Length, rounded up to 40 ms |
+| `--guidance S,N,D` | Style, note and drum guidance, each -1 to 7. The default is `3,1,1`. Style and notes move in steps of 0.2, and drums in steps of 1 |
+| `--notes FILE` | Notes to play, one per line: start and duration in seconds, then MIDI pitch |
+| `--notes-only` | Silence every pitch that is not held. Without it, the model may add its own |
+| `--note-onsets` | Strike each note when it starts. Without it, the model decides when a held note sounds again |
+| `--drums on\|off` | Ask for drums, or for none. The model decides if this is omitted |
+| `--continue WAV` | Continue from the end of this audio. The output holds only the new part |
+| `--temperature T`, `--top-k K` | Sampling, 1.3 and 40 by default |
+
+The [style options](#native-musiccoca-prompts) work as they do for MRT3, including weights and precomputed `--style-tokens`. A continuation re-encodes its context, so its waveform does not meet the original sample for sample. Crossfade the two if you join them.
+
+### play live
+
+Pass `-` as the output to write stereo 48 kHz s16le to stdout as it is generated. `--pace` holds generation to realtime, `--buffer` blocks of 40 ms ahead of playback (2 by default), and reports missed deadlines at the end. Omit `--seconds` to play until `quit`.
+
+```sh
+build-cuda/bin/mrt-generate --generate models/magenta-realtime-2-base-Q8_0.gguf \
+  models/spectrostream-mrt3-F32.gguf - --pace --backend cuda \
+  --musiccoca "$musiccoca" --prompt "warm electric piano" \
+  | ffplay -nodisp -f s16le -ar 48000 -ch_layout stereo -
+```
+
+stdin takes one command per line while it plays. An invalid command is reported and ignored.
+
+| Command | Effect |
+|---|---|
+| `on PITCH`, `off PITCH`, `all-off` | Hold and release MIDI pitches |
+| `drums on`, `drums off`, `drums auto` | Ask for drums, for none, or leave it to the model |
+| `notes-only on\|off`, `note-onsets on\|off` | As the options above |
+| `guidance S,N,D`, `temperature T`, `top-k K` | Change the sound controls |
+| `quit` | Stop |
+
+`--live-style` and `--style-weights` files are reloaded while it plays, as in [`--stream`](#blend-and-change-styles-during-a-stream). A change is heard from the block after next, plus whatever is buffered.
+
 ## run the native transformer
 
 Write 24 integers per line to `conditioning.txt`. Each line describes one 40 ms frame in this order.
@@ -58,6 +118,17 @@ Roles are bass, drums, other, bass+drums, bass+other, drums+other, and bass+drum
 build-cuda/bin/mrt-generate models/magenta-realtime-3-base-F32.gguf conditioning.txt \
   --backend cuda --seed 42 > accompaniment-tokens.txt
 ```
+
+An MRT2 checkpoint takes 144 integers per line instead.
+
+| Values | Meaning | Range |
+|---:|---|---|
+| 12 | MusicCoCa style codes | `0..1023`, or `-1` to mask |
+| 128 | One state per MIDI pitch: off, sustained, struck, or held with the onset left to the model | `0..3`, or `-1` to leave the pitch to the model |
+| 1 | Drums off or on | `0..1`, or `-1` to mask |
+| 3 | Style, note and drum guidance bins | `0..40`, `0..40`, `0..8` |
+
+Convert its bins with `-1 + 0.2 * bin` for style and notes, and `-1 + bin` for drums. The defaults are `20 10 2`.
 
 The result contains 12 raw codes per line, one per output codebook. Use `--temperature 0` for greedy generation. Use `--force-tokens FILE` to feed known output tokens back into the model when comparing logits. Pass `--logits FILE` to record little-endian FP32 logits in frame, level, code order.
 

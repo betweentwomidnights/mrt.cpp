@@ -222,6 +222,16 @@ void Graph::compute(ggml_backend_t backend) {
     }
 }
 
+std::string gguf_string(const std::string & path, const std::string & key) {
+    Handle<gguf_context, gguf_free> file(gguf_init_from_file(path.c_str(), {true, nullptr}), gguf_free);
+    if (!file) {
+        throw std::runtime_error("could not read GGUF: " + path);
+    }
+    const auto id = gguf_find_key(file.get(), key.c_str());
+    if (id < 0 || gguf_get_kv_type(file.get(), id) != GGUF_TYPE_STRING) return {};
+    return gguf_get_val_str(file.get(), id);
+}
+
 Weights::Weights(ggml_backend_t backend, const std::string & path,
                  const std::string & architecture, int count, bool reduced_precision) {
     ggml_context * tensor_context = nullptr;

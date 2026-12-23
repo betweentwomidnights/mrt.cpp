@@ -12,6 +12,7 @@ constexpr int audio_levels = 8;
 constexpr int output_levels = 12;
 constexpr int codebook_size = 1024;
 
+// MRT3's conditioning. MRT2's is GenerationCondition in generation.h.
 using Conditioning = std::array<int32_t, style_levels + audio_levels + 4>;
 using Tokens = std::array<int32_t, output_levels>;
 using Logits = std::array<float, codebook_size>;
@@ -35,9 +36,19 @@ public:
     Model(const std::string & path, const std::string & backend, int threads);
     ~Model();
 
-    void begin_frame(const Conditioning & condition, FrameTiming * timing = nullptr, bool split = false);
+    // How many conditioning values each frame takes: 24 for MRT3, 144 for MRT2.
+    size_t condition_size() const;
+
+    template <size_t N>
+    void begin_frame(const std::array<int32_t, N> & condition, FrameTiming * timing = nullptr, bool split = false) {
+        begin_frame(condition.data(), N, timing, split);
+    }
+    // Throws invalid_argument if the values do not fit this checkpoint.
+    void begin_frame(const int32_t * condition, size_t count, FrameTiming * timing = nullptr, bool split = false);
     Logits depth_logits(FrameTiming * timing = nullptr);
     void accept_token(int32_t token);
+    // Finishes a frame whose codes are already known, without the depth steps.
+    void accept_frame(const Tokens & codes);
     ModelMemory memory() const;
 
 private:

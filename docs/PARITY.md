@@ -28,6 +28,24 @@ python tools/check-parity.py "$parity_dir/reference.f32" "$parity_dir/cuda.f32"
 On the Spark, both CPU and CUDA matched all 660 JAX greedy choices. The maximum absolute logit differences were 0.00030 on CPU and 0.00034 on CUDA. The reference runs the JAX model in FP32 with forced feedback. The shipping Apple runtime uses quantized MLX weights and its own sampling implementation.
 
 
+### MRT2
+
+Pass `--model mrt2_base` or `--model mrt2_small` to the reference tool. Its 144 conditioning values change every frame and cover every note state and guidance bin range, and 55 frames cross both models' windows (26 frames for base, 42 for small).
+
+```sh
+PYTHONPATH=.work/reference JAX_PLATFORMS=cpu python tools/reference-jax.py \
+  models/mrt2_base.safetensors "$parity_dir" --model mrt2_base
+```
+
+Every FP32 run on the Spark matched all 660 JAX greedy choices.
+
+| Checkpoint | CPU, maximum logit difference | CUDA, maximum logit difference |
+|---|---:|---:|
+| base | 0.000056 | 0.00037 |
+| small | 0.000057 | 0.00021 |
+
+The converter folds MRT2's learned query scales into the query projections, and rescales its sink keys to match, so attention runs without an extra step. The SpectroStream decoder tensors in both MRT2 checkpoints are bit-identical to MRT3's.
+
 ## SpectroStream
 
 Use a 48 kHz mono or stereo fixture with more than 64 frames to check the chunk boundary. The reference tool extracts the encoder codes and decodes a fixed test sequence so their errors can be checked independently.

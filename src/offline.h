@@ -23,6 +23,9 @@ constexpr int max_style_guidance_bin = 25;
 constexpr int max_audio_guidance_bin = 20;
 constexpr int max_role_guidance_bin = 25;
 
+// The nearest bin to a guidance strength. Throws outside the trained range.
+int guidance_bin(float value, float origin, float step, int max, const char * name);
+
 // The nearest bins to strengths in the model's units. Throws outside the trained range.
 Guidance guidance_bins(float style, float audio, float role);
 
@@ -36,9 +39,18 @@ struct Sampling {
     bool split_encoder = false;
 };
 
-Tokens generate_frame(Model & model, const Conditioning & condition, const Sampling & sampling,
+Tokens generate_frame(Model & model, const int32_t * condition, std::size_t condition_size, const Sampling & sampling,
                       std::mt19937 & rng, const Tokens * forced = nullptr,
                       std::ostream * logits_out = nullptr, FrameTiming * timing = nullptr);
+
+template <std::size_t N>
+Tokens generate_frame(Model & model, const std::array<int32_t, N> & condition, const Sampling & sampling,
+                      std::mt19937 & rng) {
+    return generate_frame(model, condition.data(), N, sampling, rng);
+}
+
+// Accompaniment needs MRT3's audio input. Throws for an MRT2 checkpoint.
+void check_accompaniment_model(const Model & model);
 
 struct OfflineRender {
     std::string model_path;
