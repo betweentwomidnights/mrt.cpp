@@ -1,14 +1,13 @@
 #pragma once
-// The gary look shared with sa3-iplug2-demo and gary4juce: black panels, red
-// accents, white text and lowercase labels. The palette matches the demo's
-// SA3UITheme.h.
-#include "IControl.h"
+// The controls the jam plug-ins share: black panels, red accents, white text and
+// lowercase labels. The palette matches SA3UITheme.h in sa3-iplug2-demo.
+#include "IControls.h"
 
 #include <algorithm>
 #include <functional>
 #include <string>
 
-namespace gary {
+namespace ui {
 
 using namespace iplug;
 using namespace igraphics;
@@ -127,7 +126,9 @@ private:
 // segments; longer lists open a menu.
 class Choice : public IControl {
 public:
-  Choice(int param, const char* label) : IControl(IRECT(), param), label_(label) {}
+  Choice(int param, const char* label) : IControl(IRECT(), param), label_(label) {
+    DisablePrompt(false); // iPlug2 otherwise ignores the menu
+  }
 
   void Draw(IGraphics& g) override {
     const bool enabled = !IsDisabled();
@@ -266,6 +267,39 @@ private:
   }
 
   std::string label_;
+};
+
+// A one-line style prompt that turns into a text entry when clicked.
+class PromptField : public IEditableTextControl {
+public:
+  PromptField(const char* initial, std::function<void(const char*)> change)
+      : IEditableTextControl(IRECT(), initial, Label(13.f, COLOR_WHITE).WithTEColors(PanelDark(), COLOR_WHITE)),
+        change_(std::move(change)) {
+    SetTextEntryLength(280);
+    SetTooltip("Type a style, instrument, mood, or genre");
+  }
+
+  void Draw(IGraphics& g) override {
+    g.FillRoundRect(ButtonFill(), mRECT, 3.f);
+    g.DrawRoundRect(GetMouseIsOver() ? Red() : Frame(), mRECT, 3.f);
+    const auto body = mRECT.GetReducedFromLeft(9).GetReducedFromRight(8);
+    const bool empty = !*GetStr();
+    const IText text = mText.WithFGColor(empty ? TextDim() : COLOR_WHITE);
+    g.DrawText(text, empty ? "type a prompt" : FitText(g, text, GetStr(), body.W()).c_str(), body);
+  }
+
+  void OnMouseDown(float, float, const IMouseMod&) override {
+    GetUI()->CreateTextEntry(*this, mText, mRECT.GetReducedFromLeft(5), GetStr());
+  }
+
+  void OnTextEntryCompletion(const char* str, int) override {
+    SetStr(str);
+    SetDirty(false);
+    change_(str);
+  }
+
+private:
+  std::function<void(const char*)> change_;
 };
 
 }

@@ -179,7 +179,11 @@ GenerationStream::GenerationStream(const OfflineRender & settings)
 }
 
 void GenerationStream::start(const GenerationControls & controls, std::vector<float> context) {
-    if (started_) throw std::logic_error("the stream has already started");
+    if (started_) {
+        started_ = false;
+        model_.reset();
+        codec_.reset();
+    }
     PCMFrame discarded;
     if (!context.empty()) {
         const auto codes = encode_context(codec_, std::move(context));

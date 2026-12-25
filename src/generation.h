@@ -83,6 +83,8 @@ public:
     // Generates the first frame, which the decoder holds until it has seen the
     // second. With context, it continues from the end of that 48 kHz
     // interleaved stereo, which is padded at the front to whole frames.
+    // Starting again forgets what came before but keeps the random sequence
+    // going, so the same controls do not repeat the same music.
     void start(const GenerationControls & controls, std::vector<float> context = {});
 
     // Generates one more frame and returns the audio of the one before, so new

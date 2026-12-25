@@ -664,6 +664,13 @@ struct SpectroStream::Impl {
         return true;
     }
 
+    void reset() {
+        for (auto * histories : {&encoder_history, &decoder_history}) {
+            for (auto & entry : *histories) ggml_backend_buffer_clear(entry.second.buffer.get(), 0);
+        }
+        synthesis_tail = {};
+        encoder_primed = decoder_primed = false;
+    }
 };
 
 SpectroStream::SpectroStream(const std::string & path, const std::string & backend, int threads)
@@ -682,5 +689,6 @@ bool SpectroStream::encode_frame(const PCMFrame & input, InputCodes & codes) {
 bool SpectroStream::decode_frame(const OutputCodes & codes, PCMFrame & output) {
     return impl_->decode_frame(codes, output);
 }
+void SpectroStream::reset() { impl_->reset(); }
 
 }  // namespace mrt

@@ -50,6 +50,8 @@ public:
     // Finishes a frame whose codes are already known, without the depth steps.
     void accept_frame(const Tokens & codes);
     ModelMemory memory() const;
+    // Forgets every frame so far, keeping the weights loaded.
+    void reset();
 
 private:
     struct Impl;

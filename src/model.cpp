@@ -544,6 +544,18 @@ struct Model::Impl {
         level = output_levels;
         ++frame;
     }
+
+    // Attention reads only the rows that frame has reached, so old cache rows
+    // can stay. The window fills again through the shared allocator, which
+    // moves the cached frame graph's tensors.
+    void reset() {
+        steady_frame.reset();
+        frame = 0;
+        level = output_levels;
+        last = {};
+        depth_input = 0;
+        logits_ready = false;
+    }
 };
 
 Model::Model(const std::string & path, const std::string & backend, int threads)
@@ -554,6 +566,7 @@ void Model::begin_frame(const int32_t * condition, size_t count, FrameTiming * t
     impl_->begin_frame(condition, count, timing, split);
 }
 Logits Model::depth_logits(FrameTiming * timing) { return impl_->depth_logits(timing); }
+void Model::reset() { impl_->reset(); }
 ModelMemory Model::memory() const {
     size_t scratch = ggml_gallocr_get_buffer_size(impl_->allocator.get(), 0);
     for (const auto & depth : impl_->depth_graphs) {

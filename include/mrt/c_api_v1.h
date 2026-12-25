@@ -195,6 +195,74 @@ typedef struct {
 
 MRT_API const mrt_stream_api_v1 *MRT_CALL mrt_get_stream_api(uint32_t abi_version);
 
+/* MRT2 generation, added after runtime 0.4.0. It makes music from a style, notes
+   and drums, with no input to follow, so its context needs an MRT2 checkpoint.
+   Styles are encoded with the streaming table's encode_style. Blocks have the
+   streaming table's sample rate, channels and size. */
+#define MRT_GENERATION_ABI_VERSION_1 1u
+#define MRT_NOTE_COUNT_V1 128u
+
+enum {
+    MRT_NOTE_FREE = -1,     /* the model decides */
+    MRT_NOTE_OFF = 0,
+    MRT_NOTE_SUSTAINED = 1,
+    MRT_NOTE_ONSET = 2,     /* struck in this block */
+    MRT_NOTE_HELD = 3       /* sounding, and the model decides whether it is struck */
+};
+enum { MRT_DRUMS_AUTO = -1, MRT_DRUMS_OFF = 0, MRT_DRUMS_ON = 1 };
+
+typedef struct mrt_generator mrt_generator;
+
+typedef struct {
+    uint32_t size;
+    float temperature;    /* controls_init sets 1.3 */
+    uint32_t top_k;       /* 40 */
+    int32_t drums;        /* MRT_DRUMS_AUTO */
+    float style_guidance; /* 3, from -1 to 7 in steps of 0.2 */
+    float note_guidance;  /* 1, from -1 to 7 in steps of 0.2 */
+    float drum_guidance;  /* 1, from -1 to 7 in steps of 1 */
+} mrt_generation_controls_v1;
+
+/* Audio to continue from: interleaved mono or stereo at any supported rate. The
+   model remembers about the last 20 seconds. */
+typedef struct {
+    uint32_t size;
+    const float *audio;
+    uint64_t frames;
+    uint32_t channels;
+    uint32_t sample_rate;
+} mrt_generation_context_v1;
+
+#define MRT_GENERATION_CONTROLS_V1_MIN_SIZE (offsetof(mrt_generation_controls_v1, drum_guidance) + sizeof(float))
+#define MRT_GENERATION_CONTEXT_V1_MIN_SIZE (offsetof(mrt_generation_context_v1, sample_rate) + sizeof(uint32_t))
+
+typedef struct {
+    uint32_t size;
+    uint32_t abi_version;
+    void (MRT_CALL *controls_init)(mrt_generation_controls_v1 *);
+    void (MRT_CALL *context_init)(mrt_generation_context_v1 *);
+    /* Off the audio callback: loads the weights and warms up the graphs. The
+       mrt_context can be destroyed afterwards. NULL controls keep the defaults. */
+    mrt_status_v1 (MRT_CALL *create)(const mrt_context *, const mrt_generation_controls_v1 *, uint32_t seed,
+                                     mrt_generator **, mrt_error_v1 *);
+    void (MRT_CALL *destroy)(mrt_generator *);
+    /* Serialize the calls below. Pass NULL and zero to clear the current style. */
+    mrt_status_v1 (MRT_CALL *set_style)(mrt_generator *, const int32_t *tokens, uint32_t token_count, mrt_error_v1 *);
+    mrt_status_v1 (MRT_CALL *set_controls)(mrt_generator *, const mrt_generation_controls_v1 *, mrt_error_v1 *);
+    /* Call before the first next, and again at any time to forget what came
+       before. The context may be NULL. Notes are MRT_NOTE_COUNT_V1 states, or
+       NULL and zero to leave every pitch to the model. */
+    mrt_status_v1 (MRT_CALL *start)(mrt_generator *, const mrt_generation_context_v1 *,
+                                    const int32_t *notes, uint32_t note_count, mrt_error_v1 *);
+    /* Takes the next block's audio. The decoder is one block behind the model, so
+       these notes, style and controls are heard in the block after. Audio leaves
+       with headroom: a gain of 0.5 is already applied. */
+    mrt_status_v1 (MRT_CALL *next)(mrt_generator *, const int32_t *notes, uint32_t note_count,
+                                   float *audio, uint32_t frames, mrt_stream_timing_v1 *, mrt_error_v1 *);
+} mrt_generation_api_v1;
+
+MRT_API const mrt_generation_api_v1 *MRT_CALL mrt_get_generation_api(uint32_t abi_version);
+
 #ifdef __cplusplus
 }
 #endif

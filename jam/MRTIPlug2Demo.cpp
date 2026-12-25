@@ -1,7 +1,7 @@
 #include "MRTIPlug2Demo.h"
 #include "IPlug_include_in_plug_src.h"
 #include "IControls.h"
-#include "GaryControls.h"
+#include "JamControls.h"
 #include "Platform.h"
 
 #include <algorithm>
@@ -16,6 +16,7 @@
 using namespace iplug;
 using namespace igraphics;
 using namespace mrtjam;
+using ui::PromptField;
 
 namespace {
 enum Tags { kStatus = 1, kTransport, kRecord, kMeter, kRoleControl, kAddStyle, kStyleHelp, kFooter,
@@ -95,44 +96,11 @@ public:
   }
   void Draw(IGraphics& g) override {
     const IRECT bar(mRECT.L, mRECT.MH() - 2.f, mRECT.R, mRECT.MH() + 2.f);
-    g.FillRoundRect(gary::FrameSoft(), bar, 2.f);
-    if (progress_ > 0) g.FillRoundRect(gary::Red(), IRECT(bar.L, bar.T, bar.L + bar.W() * progress_, bar.B), 2.f);
+    g.FillRoundRect(ui::FrameSoft(), bar, 2.f);
+    if (progress_ > 0) g.FillRoundRect(ui::Red(), IRECT(bar.L, bar.T, bar.L + bar.W() * progress_, bar.B), 2.f);
   }
 private:
   float progress_ = 0.f;
-};
-
-class PromptField : public IEditableTextControl {
-public:
-  PromptField(const char* initial, std::function<void(const char*)> change)
-      : IEditableTextControl(IRECT(), initial, gary::Label(13.f, COLOR_WHITE).WithTEColors(gary::PanelDark(), COLOR_WHITE)),
-        change_(std::move(change)) {
-    SetTextEntryLength(280);
-    SetTooltip("Type a style, instrument, mood, or genre");
-  }
-
-  void Draw(IGraphics& g) override {
-    using namespace gary;
-    g.FillRoundRect(ButtonFill(), mRECT, 3.f);
-    g.DrawRoundRect(GetMouseIsOver() ? Red() : Frame(), mRECT, 3.f);
-    const auto body = mRECT.GetReducedFromLeft(9).GetReducedFromRight(8);
-    const bool empty = !*GetStr();
-    const IText text = mText.WithFGColor(empty ? TextDim() : COLOR_WHITE);
-    g.DrawText(text, empty ? "type a prompt" : FitText(g, text, GetStr(), body.W()).c_str(), body);
-  }
-
-  void OnMouseDown(float, float, const IMouseMod&) override {
-    GetUI()->CreateTextEntry(*this, mText, mRECT.GetReducedFromLeft(5), GetStr());
-  }
-
-  void OnTextEntryCompletion(const char* str, int) override {
-    SetStr(str);
-    SetDirty(false);
-    change_(str);
-  }
-
-private:
-  std::function<void(const char*)> change_;
 };
 }
 
@@ -178,7 +146,7 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
 
   mMakeGraphicsFunc = [this] { return MakeGraphics(*this, PLUG_WIDTH, PLUG_HEIGHT, PLUG_FPS, GetScaleForScreen(PLUG_WIDTH, PLUG_HEIGHT)); };
   mLayoutFunc = [this](IGraphics* g) {
-    using namespace gary;
+    using namespace ui;
     g->LoadFont(font, ROBOTO_FN);
     g->AttachPanelBackground(Background());
     g->EnableMouseOver(true);
@@ -572,7 +540,7 @@ void MRTIPlug2Demo::savePreset() {
 void MRTIPlug2Demo::updatePresetLabel() {
   auto* g = GetUI();
   if (!g) return;
-  auto* button = static_cast<gary::MenuButton*>(g->GetControlWithTag(kPresetName));
+  auto* button = static_cast<ui::MenuButton*>(g->GetControlWithTag(kPresetName));
   if (!button) return;
   std::string label;
   if (!presetNotice_.empty()) label = presetNotice_;
@@ -673,7 +641,7 @@ void MRTIPlug2Demo::OnIdle() {
                      showError ? stream_.message() : std::string{};
   auto* statusText = static_cast<Text*>(g->GetControlWithTag(kStatus));
   statusText->SetStr(error.empty() ? status.c_str() : error.c_str());
-  IColor statusColor = !error.empty() ? gary::Red() : phase == Phase::live ? gary::Green() : COLOR_WHITE;
+  IColor statusColor = !error.empty() ? ui::Red() : phase == Phase::live ? ui::Green() : COLOR_WHITE;
   if (statusColor != statusText->GetText().mFGColor) {
     statusText->SetText(statusText->GetText().WithFGColor(statusColor));
     statusText->SetDirty(false);
@@ -682,7 +650,7 @@ void MRTIPlug2Demo::OnIdle() {
   std::snprintf(meters, sizeof(meters), "input %.0f%%     %s %.1f ms     missed output blocks %d",
                 inputPeak_.load() * 100, local ? "local tick" : "rtt", stream_.blockTimeTenths() / 10., missed_.load());
   static_cast<Text*>(g->GetControlWithTag(kMeter))->SetStr(meters);
-  auto* transport = static_cast<gary::Button*>(g->GetControlWithTag(kTransport));
+  auto* transport = static_cast<ui::Button*>(g->GetControlWithTag(kTransport));
   transport->SetLabel(button);
   transport->SetActive(phase == Phase::live || phase == Phase::reconnecting);
   transport->SetDisabled(invalidPort || !rateOkay_ || phase == Phase::closing || (idle && (needModels || downloading)));
@@ -698,14 +666,14 @@ void MRTIPlug2Demo::OnIdle() {
   }
   auto* modelText = static_cast<Text*>(g->GetControlWithTag(kModelStatus));
   modelText->SetStr(modelStatus.c_str());
-  IColor modelColor = modelError ? gary::Red() : needModels ? COLOR_WHITE : gary::Green();
+  IColor modelColor = modelError ? ui::Red() : needModels ? COLOR_WHITE : ui::Green();
   if (modelColor != modelText->GetText().mFGColor) {
     modelText->SetText(modelText->GetText().WithFGColor(modelColor));
     modelText->SetDirty(false);
   }
   static_cast<ProgressBar*>(g->GetControlWithTag(kModelProgress))
       ->SetProgress(downloading ? downloader_.progress() : needModels ? 0.f : 1.f);
-  auto* download = static_cast<gary::Button*>(g->GetControlWithTag(kDownload));
+  auto* download = static_cast<ui::Button*>(g->GetControlWithTag(kDownload));
   const auto downloadLabel = downloading ? std::string("cancel") : needModels ? "download " + humanBytes(missing_) : std::string("downloaded");
   download->SetLabel(downloadLabel.c_str());
   download->SetActive(downloading);
@@ -716,7 +684,7 @@ void MRTIPlug2Demo::OnIdle() {
   const char* recordLabel = "record";
   if (take == TakePhase::recording) recordLabel = "finish take";
   if (take == TakePhase::saving) recordLabel = "saving take...";
-  auto* record = static_cast<gary::Button*>(g->GetControlWithTag(kRecord));
+  auto* record = static_cast<ui::Button*>(g->GetControlWithTag(kRecord));
   record->SetLabel(recordLabel);
   record->SetActive(take == TakePhase::recording);
   record->SetDisabled(take == TakePhase::saving || (take != TakePhase::recording && phase != Phase::live));
