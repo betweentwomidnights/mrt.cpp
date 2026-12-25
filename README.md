@@ -1,8 +1,10 @@
 # mrt.cpp
 
-this is [magenta-realtime-3](https://github.com/magenta/magenta-realtime/tree/v3.0.0) in C++ using ggml. it uses the same shared [ggml fork](https://github.com/betweentwomidnights/ggml) as [sa3.cpp](https://github.com/betweentwomidnights/sa3.cpp), [yuey.cpp](https://github.com/betweentwomidnights/yuey.cpp), [audiocraft.cpp](https://github.com/betweentwomidnights/audiocraft.cpp), [stems.cpp](https://github.com/betweentwomidnights/stems.cpp), [heartcodec.cpp](https://github.com/betweentwomidnights/heartcodec.cpp) and [acemusic.cpp](https://github.com/betweentwomidnights/acemusic.cpp).
+this is [magenta-realtime-3](https://github.com/magenta/magenta-realtime/tree/v3.0.0) in C++ using ggml, and magenta-realtime-2 too. it uses the same shared [ggml fork](https://github.com/betweentwomidnights/ggml) as [sa3.cpp](https://github.com/betweentwomidnights/sa3.cpp), [yuey.cpp](https://github.com/betweentwomidnights/yuey.cpp), [audiocraft.cpp](https://github.com/betweentwomidnights/audiocraft.cpp), [stems.cpp](https://github.com/betweentwomidnights/stems.cpp), [heartcodec.cpp](https://github.com/betweentwomidnights/heartcodec.cpp) and [acemusic.cpp](https://github.com/betweentwomidnights/acemusic.cpp).
 
 it runs faster than realtime on a 5070 laptop GPU with 8 GB of VRAM using the Q4_K_M model. each 40 ms block takes about 30 ms at p95 ([benchmarks](docs/BENCHMARKS.md#rtx-5070-laptop-gpu)).
+
+MRT3 plays along with your audio. MRT2 plays on its own from a prompt, notes or a clip to continue, offline or live, and `base` also keeps up on that laptop ([how to run it](docs/CLI.md#generate-with-mrt2), [benchmarks](docs/BENCHMARKS.md#mrt2)). MRT2 is command line only for now: the darius server and the plug-ins still need MRT3.
 
 this is mostly designed for downstream usage in [gary4local](https://github.com/betweentwomidnights/gary-localhost-installer), which runs it as the darius service. that server also supports MRTIPlug2Demo, the iPlug2 app in this repo, for live realtime jamming; MRTIPlug2Embedded does the same without a server. inside [gary4juce](https://github.com/betweentwomidnights/gary4juce), darius is used for offline accompaniment.
 
@@ -49,6 +51,6 @@ keep `-DGGML_CUDA_GRAPHS=ON`: ggml builds without CUDA graphs by default, and re
 
 ## credits and references
 
-the port follows the [Magenta RealTime 3 v3.0.0 release](https://github.com/magenta/magenta-realtime/tree/v3.0.0) from Google DeepMind, including its inference-time temporal attention weights, and matches the JAX reference's greedy tokens on the [parity fixture](docs/PARITY.md). MusicCoCa runs through [LiteRT](https://github.com/google-ai-edge/LiteRT) with the released assets. the WAV reader, resampler and Signalsmith FFT come from [sa3.cpp](https://github.com/betweentwomidnights/sa3.cpp), and MRTIPlug2Demo is built on [iPlug2](https://github.com/iPlug2/iPlug2). see [third-party notices](THIRD_PARTY_NOTICES.md).
+the port follows the [Magenta RealTime 3 v3.0.0 release](https://github.com/magenta/magenta-realtime/tree/v3.0.0) from Google DeepMind, including its inference-time temporal attention weights, and both models match the JAX reference's greedy tokens on the [parity fixtures](docs/PARITY.md). MusicCoCa runs through [LiteRT](https://github.com/google-ai-edge/LiteRT) with the released assets. the WAV reader, resampler and Signalsmith FFT come from [sa3.cpp](https://github.com/betweentwomidnights/sa3.cpp), and MRTIPlug2Demo is built on [iPlug2](https://github.com/iPlug2/iPlug2). see [third-party notices](THIRD_PARTY_NOTICES.md).
 
-License: [MIT](LICENSE). Model weights have their own terms; see [Google DeepMind's model card](https://github.com/magenta/magenta-realtime/blob/v3.0.0/MODEL-MRT3.md).
+License: [MIT](LICENSE). Model weights have their own terms; see Google DeepMind's model cards for [MRT3](https://github.com/magenta/magenta-realtime/blob/v3.0.0/MODEL-MRT3.md) and [MRT2](https://huggingface.co/google/magenta-realtime-2).

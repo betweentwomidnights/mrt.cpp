@@ -21,7 +21,9 @@ AccompanimentStream::AccompanimentStream(const OfflineRender & settings, int rol
     : sampling_(settings.sampling), condition_(accompaniment_condition(role, {})), controls_(std::move(controls)),
       rng_(sampling_.seed),
       codec_(settings.codec_path, settings.backend, settings.threads),
-      model_(settings.model_path, settings.backend, settings.threads) {}
+      model_(settings.model_path, settings.backend, settings.threads) {
+    check_accompaniment_model(model_);
+}
 
 bool AccompanimentStream::push(const PCMFrame & input, PCMFrame & result, StreamTiming * timing) {
     const auto begin = timing ? Clock::now() : Clock::time_point{};

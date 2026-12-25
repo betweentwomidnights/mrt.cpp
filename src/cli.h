@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
@@ -13,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 namespace mrt {
 
@@ -76,20 +78,27 @@ T number(const std::string & value) {
     }
 }
 
-template <size_t N>
-std::array<int32_t, N> parse_row(const std::string & line, const std::string & location) {
-    std::array<int32_t, N> values{};
+inline std::vector<int32_t> parse_values(const std::string & line, const std::string & location, size_t count) {
+    std::vector<int32_t> values(count);
     std::istringstream input(line);
     for (auto & value : values) {
         if (!(input >> value)) {
-            throw std::runtime_error(location + ": expected " + std::to_string(N) + " integers");
+            throw std::runtime_error(location + ": expected " + std::to_string(count) + " integers");
         }
     }
     std::string extra;
     if (input >> extra) {
-        throw std::runtime_error(location + ": expected exactly " + std::to_string(N) + " integers");
+        throw std::runtime_error(location + ": expected exactly " + std::to_string(count) + " integers");
     }
     return values;
+}
+
+template <size_t N>
+std::array<int32_t, N> parse_row(const std::string & line, const std::string & location) {
+    const auto values = parse_values(line, location, N);
+    std::array<int32_t, N> row;
+    std::copy(values.begin(), values.end(), row.begin());
+    return row;
 }
 
 }  // namespace mrt

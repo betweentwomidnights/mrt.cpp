@@ -37,15 +37,15 @@ int sample(const Logits & logits, float temperature, int top_k, std::mt19937 & r
     return order[draw(rng)];
 }
 
+}  // namespace
+
 int guidance_bin(float value, float origin, float step, int max, const char * name) {
     const auto bin = std::isfinite(value) ? std::lround((value - origin) / step) : -1L;
     if (bin < 0 || bin > max) {
-        throw std::invalid_argument(std::string(name) + " guidance is outside the range MRT3 was trained on");
+        throw std::invalid_argument(std::string(name) + " guidance is outside the range the model was trained on");
     }
     return static_cast<int>(bin);
 }
-
-}  // namespace
 
 Guidance guidance_bins(float style, float audio, float role) {
     return {guidance_bin(style, -1, 0.2f, max_style_guidance_bin, "style"),
@@ -64,12 +64,18 @@ Conditioning accompaniment_condition(int role, const std::array<int32_t, style_l
     return condition;
 }
 
-Tokens generate_frame(Model & model, const Conditioning & condition,
+void check_accompaniment_model(const Model & model) {
+    if (model.condition_size() != Conditioning{}.size()) {
+        throw std::invalid_argument("accompanying input audio needs an MRT3 checkpoint");
+    }
+}
+
+Tokens generate_frame(Model & model, const int32_t * condition, std::size_t condition_size,
                            const Sampling & args, std::mt19937 & rng,
                            const Tokens * forced, std::ostream * logits_out,
                            FrameTiming * timing) {
     ProfileRange profile("mrt.frame");
-    model.begin_frame(condition, timing, args.split_encoder);
+    model.begin_frame(condition, condition_size, timing, args.split_encoder);
     Tokens tokens{};
     for (int level = 0; level < output_levels; ++level) {
         auto logits = model.depth_logits(timing);
@@ -121,6 +127,7 @@ OfflineResult render_offline(const OfflineRender & settings, std::vector<float> 
         std::mt19937 rng(settings.sampling.seed);
         if (progress) progress(RenderStage::generate, 0, result.model_frames);
         Model model(settings.model_path, settings.backend, settings.threads);
+        check_accompaniment_model(model);
         const auto start = Clock::now();
         for (size_t frame = 0; frame < result.model_frames; ++frame) {
             std::copy_n(encoded.data() + frame * audio_levels, audio_levels, condition.begin() + style_levels);

@@ -1,4 +1,6 @@
-# Offline accompaniment for darius
+# Offline rendering for darius
+
+`POST /render` accompanies a recording with MRT3, described first. [`POST /generate`](#generate-with-mrt2) plays MRT2 from MIDI notes, a style, or the end of a recording.
 
 Start with a single MRT3 stream conditioned on the guitar and a target role. Use `bass+drums+other` for one full-band accompaniment and blend prompts such as `liquid drum and bass` and `muted trumpet`. The existing Jam app can continue to use the same server for live accompaniment.
 
@@ -33,6 +35,59 @@ The native server also reads optional sampling and guidance settings. Leaving th
 | `roleGuidance` | 3.6 | -1 to 4, steps of 0.2 | How strictly MRT3 keeps to the role. |
 
 MRT3 was trained across these guidance ranges, and each value rounds to the nearest step. The server rejects values outside them. The seed also seeds MusicCoCa's text mapper, so it changes how prompts are encoded as well as how tokens are sampled.
+
+## Generate with MRT2
+
+`POST /generate` takes a JSON object and returns stereo 48 kHz PCM16. Notes are in beats, as a DAW keeps them, so they need no conversion to seconds.
+
+```json
+{
+  "bpm": 84,
+  "bars": 8,
+  "notes": [{"beat": 0, "beats": 4, "pitch": 60}, {"beat": 4, "beats": 4, "pitch": 63}],
+  "styles": [{"text": "neo-soul band with Rhodes, bass and drums", "weight": 1}],
+  "drums": "on",
+  "pulse": 1,
+  "countIn": 4,
+  "seed": 1
+}
+```
+
+| Key | Default | Effect |
+|---|---|---|
+| `model` | the first in `/health`'s `generateModels` | `mrt2-base` or `mrt2-small` |
+| `styles` | none | Up to four prompts with weights from 0 to 1. `prompts` and `mix` work as they do for `/render`. |
+| `notes` | none | `beat` counts from 0, `beats` is the length and `pitch` is 0 to 127. Without notes, MRT2 chooses what to play. |
+| `bpm`, `beatsPerBar` | none, 4 | Notes, `bars` and the count-in need `bpm`, from 30 to 300. |
+| `bars` or `seconds` | to the end of the last note's bar | Length. `MRT_MAX_SECONDS` limits it. |
+| `pulse` | 0 | Strikes held notes again on every multiple of this many beats. |
+| `countIn` | 0 | Bars of drums, up to 8, that MRT2 hears first. They are not in the result. |
+| `audio_data` | none | A WAV in base64 to continue from, instead of a count-in. MRT2 hears its last 30 seconds. |
+| `drums` | `auto` | `on`, `off`, or `auto` for MRT2 to decide. |
+| `notesOnly` | true | Silences every pitch that is not in `notes`. With false, MRT2 adds its own. |
+| `strike` | true | Strikes each note where it starts. With false, MRT2 phrases the held notes itself. |
+| `seed` | 0 | The same seed and settings repeat a render exactly. |
+| `temperature`, `topK` | 1.3, 40 | As for `/render`. |
+| `styleGuidance`, `noteGuidance`, `drumGuidance` | 3, 5, 1 | How firmly MRT2 follows each, from -1 to 7. Lower note guidance leaves out some of the notes. |
+
+The result has exactly the length asked for, and its first beat is its first sample. MRT2 works in 40 ms frames, so a note can sound up to about 20 ms before or after its place.
+
+A continuation holds only the new audio, and beat 0 is where the recording ends. End the recording on a bar line, and give its tempo as `bpm` if you send notes. MRT2 plays about as loud as what it heard, and the result is only turned down to keep it from clipping. The two waveforms do not meet sample for sample, so crossfade them if you join them.
+
+A request the server cannot render returns 400 with the reason. `/generate` shares the single inference reservation and `/health`'s `progress` with `/render`.
+
+### Keep the tempo of the notes
+
+MRT2 has no tempo input. For MIDI with drums or a groove, send `"pulse": 1` and `"countIn": 4`. In a test with one chord held per bar at 84, 110 and 140 BPM, 16 seconds and two seeds each on base Q8_0, these renders repeated within 1 BPM of the tempo asked for:
+
+| Settings | Renders at the tempo |
+|---|---:|
+| Neither | 0 of 6 |
+| `pulse` only | 4 of 6 |
+| `countIn` only | 4 of 6, none at 84 BPM |
+| Both | 6 of 6 |
+
+The pulse strikes held chords again, so leave it out for pads that should ring. A continuation takes its tempo from the recording. Sparse single notes, such as a slow solo piano line, can come out very quiet.
 
 ## Eight bars at 84 BPM
 

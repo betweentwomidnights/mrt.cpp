@@ -1,4 +1,6 @@
-# MRT3 performance benchmarks
+# performance benchmarks
+
+Everything here measures MRT3, except the [MRT2](#mrt2) section.
 
 ## DGX Spark
 
@@ -32,6 +34,37 @@ The offline WAV path rendered 16 seconds of stereo PCM in 35.97 seconds of wall 
 A native Windows CUDA 12.8 build using Q4_K_M and the F32 codec ran the streaming C ABI with a looped 84 BPM guitar take at 25 blocks per second. All 1,500 calls completed before the next 40 ms tick. Full block processing took 26.29 ms p50, 29.78 ms p95, and 34.75 ms at peak. The run included a style change halfway through and excluded model load and warm-up. It measured inference on a fixed schedule, with device and transport timing outside the test.
 
 Two tests ran the standalone Jam app on Focusrite USB ASIO at 48 kHz with a 256-sample buffer and 0 ms extra delay. The input was quiet and both monitor levels were muted for the tests. Embedded CUDA processed 1,802 blocks with no missed output blocks, 26.99 ms p95 processing, and a 30.40 ms maximum. The gary4local-managed Vulkan session ran 1,814 blocks with no missed output blocks. Its largest round trip was 89.15 ms, including 88.89 ms in the server queue. Three preceding inference ticks took roughly 67 ms each, as both codec stages slowed while transformer time stayed near 19.5 ms.
+
+## MRT2
+
+`mrt-generate --generate` ran with `--pace` and the default two blocks (80 ms) of buffering, the prompt "disco funk with slap bass" and the F32 codec. No run missed a playback deadline. Times are p50 / p95 in milliseconds for each 40 ms block, after leaving out the first 50 blocks on the laptop and 60 on the Spark.
+
+| Device | Backend | Model | Projections | Generate | Decode | Block | Blocks |
+|---|---|---|---|---:|---:|---:|---:|
+| RTX 5070 Laptop | CUDA | base | Q4_K_M | 13.97 / 17.79 | 3.77 / 5.67 | 17.69 / 23.44 | 1,500 |
+| RTX 5070 Laptop | CUDA | base | Q8_0 | 14.56 / 17.39 | 3.22 / 3.48 | 17.83 / 20.72 | 1,500 |
+| RTX 5070 Laptop | Vulkan | base | Q4_K_M | 22.50 / 27.19 | 4.26 / 5.03 | 26.88 / 31.83 | 1,500 |
+| RTX 5070 Laptop | Vulkan | base | Q8_0 | 22.22 / 24.82 | 4.30 / 4.92 | 26.58 / 29.29 | 500 |
+| RTX 5070 Laptop | CUDA | small | Q8_0 | 4.22 / 6.44 | 3.37 / 7.13 | 7.62 / 13.55 | 1,125 |
+| RTX 5070 Laptop | Vulkan | small | Q8_0 | 9.16 / 11.68 | 4.38 / 5.84 | 13.71 / 16.90 | 1,125 |
+| DGX Spark | CUDA | base | Q4_K_M | 14.73 / 14.93 | 3.31 / 3.33 | 18.05 / 18.28 | 1,500 |
+| DGX Spark | CUDA | base | Q8_0 | 17.94 / 18.38 | 3.31 / 3.38 | 21.25 / 21.84 | 1,500 |
+| DGX Spark | CUDA | small | Q8_0 | 3.17 / 3.50 | 3.35 / 3.44 | 6.53 / 6.96 | 1,500 |
+
+The laptop ran native Windows with CUDA 12.8 and `GGML_CUDA_GRAPHS=ON`, where device memory peaked at 3,146 MiB for base Q8_0, 2,220 MiB for base Q4_K_M and 844 MiB for small Q8_0. Its timings vary between runs with the GPU's clocks: a 40-second run of base Q4_K_M took 16.10 / 16.55 ms per block. On Vulkan, base's slowest blocks took 41.3 ms with Q4_K_M and 49.7 ms with Q8_0, which the buffer absorbed.
+
+### Quantization
+
+Each FP32 model sampled 300 frames from two prompts at the default temperature and top-k. The quantized models then read the same tokens, and their full output distributions were compared with FP32's on the Spark.
+
+| Model | Projections | Mean KL divergence | Same greedy choice |
+|---|---|---:|---:|
+| base | Q8_0 | 0.0017 nats | 95.7% |
+| base | Q4_K_M | 0.053 nats | 78.8% |
+| small | Q8_0 | 0.0030 nats | 94.3% |
+| small | Q4_K_M | 0.112 nats | 68.9% |
+
+Use Q8_0 unless memory is short. On the laptop, base ran as fast with it as with Q4_K_M, and small gains almost nothing from Q4_K_M.
 
 ## Reproduce the transformer timings
 

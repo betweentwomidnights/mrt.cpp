@@ -35,6 +35,9 @@ struct Graph {
     void compute(ggml_backend_t backend);
 };
 
+// A string from a GGUF's metadata, or an empty string if it has no such key.
+std::string gguf_string(const std::string & path, const std::string & key);
+
 class Weights {
 public:
     Weights(ggml_backend_t backend, const std::string & path, const std::string & architecture,

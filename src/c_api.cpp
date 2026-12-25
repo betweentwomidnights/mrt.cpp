@@ -1,6 +1,7 @@
 #include "mrt/c_api_v1.h"
 
 #include "cli.h"
+#include "generation.h"
 #include "musiccoca.h"
 #include "offline.h"
 #include "spectrostream.h"
@@ -33,6 +34,16 @@ struct mrt_stream {
 
     mrt_stream(const mrt::OfflineRender & settings, int32_t role, mrt::StreamControls initial)
         : controls(initial), engine(settings, role, [this] { return controls; }), timeline(engine, mrt::max_stream_lead) {}
+};
+
+struct mrt_generator {
+    mrt::GenerationControls controls;
+    mrt::GenerationStream engine;
+    bool started = false;
+    bool failed = false;
+
+    mrt_generator(const mrt::OfflineRender & settings, const mrt::GenerationControls & initial)
+        : controls(initial), engine(settings) {}
 };
 
 namespace {
@@ -149,27 +160,24 @@ mrt_status_v1 MRT_CALL context_create(const mrt_context_config_v1 * config, mrt_
 
 void MRT_CALL context_destroy(mrt_context * context) { delete context; }
 
-std::vector<float> input_pcm(const mrt_render_request_v1 & request) {
-    const auto input_size = request.input_frames;
-    if (!request.audio || !input_size || input_size > std::vector<float>().max_size() / 2 ||
-        input_size > uint64_t(std::numeric_limits<int64_t>::max()) / mrt::codec_sample_rate ||
-        (request.input_channels != 1 && request.input_channels != 2) ||
-        request.input_sample_rate < 1000 || request.input_sample_rate > 384000) {
+std::vector<float> input_pcm(const float * audio, uint64_t frames, uint32_t channels, uint32_t sample_rate) {
+    if (!audio || !frames || frames > std::vector<float>().max_size() / 2 ||
+        frames > uint64_t(std::numeric_limits<int64_t>::max()) / mrt::codec_sample_rate ||
+        (channels != 1 && channels != 2) || sample_rate < 1000 || sample_rate > 384000) {
         throw std::invalid_argument("expected finite interleaved mono or stereo PCM at a supported sample rate");
     }
-    const auto count = static_cast<size_t>(input_size);
-    const auto end = request.audio + count * request.input_channels;
-    if (!std::all_of(request.audio, end, [](float sample) { return std::isfinite(sample); })) {
+    const auto count = static_cast<size_t>(frames);
+    const auto end = audio + count * channels;
+    if (!std::all_of(audio, end, [](float sample) { return std::isfinite(sample); })) {
         throw std::invalid_argument("input audio contains non-finite samples");
     }
     std::vector<float> stereo(count * 2);
-    if (request.input_channels == 2) {
-        std::copy(request.audio, end, stereo.begin());
+    if (channels == 2) {
+        std::copy(audio, end, stereo.begin());
     } else {
-        for (size_t i = 0; i < count; ++i) stereo[2 * i] = stereo[2 * i + 1] = request.audio[i];
+        for (size_t i = 0; i < count; ++i) stereo[2 * i] = stereo[2 * i + 1] = audio[i];
     }
-    return mrt::resample_interleaved_stereo(std::move(stereo), static_cast<int>(request.input_sample_rate),
-                                           mrt::codec_sample_rate);
+    return mrt::resample_interleaved_stereo(std::move(stereo), static_cast<int>(sample_rate), mrt::codec_sample_rate);
 }
 
 mrt::StyleTokens checked_tokens(const int32_t *tokens, uint32_t count) {
@@ -257,7 +265,8 @@ mrt_status_v1 MRT_CALL render(mrt_context * context, const mrt_render_request_v1
             if (request->should_cancel && request->should_cancel(request->callback_user)) throw Cancelled{};
         };
         cancel();
-        auto stereo = input_pcm(*request);
+        auto stereo = input_pcm(request->audio, request->input_frames, request->input_channels,
+                                request->input_sample_rate);
         settings.priming.bars = mrt::complete_prime_bars(static_cast<size_t>(request->input_frames),
                                                         request->input_sample_rate, settings.priming);
         const auto tokens = style_tokens(*context, *request);
@@ -414,6 +423,146 @@ const mrt_stream_api_v1 stream_api{
     stream_encode_style, stream_set_style, stream_reply, stream_advance, stream_controls_init, stream_set_controls
 };
 
+static_assert(mrt::note_count == MRT_NOTE_COUNT_V1);
+static_assert(mrt::note_free == MRT_NOTE_FREE && mrt::note_off == MRT_NOTE_OFF && mrt::note_sustained == MRT_NOTE_SUSTAINED &&
+              mrt::note_onset == MRT_NOTE_ONSET && mrt::note_held == MRT_NOTE_HELD);
+
+void MRT_CALL generation_controls_init(mrt_generation_controls_v1 * controls) {
+    const mrt::GenerationControls source;
+    mrt_generation_controls_v1 defaults{};
+    defaults.temperature = source.temperature;
+    defaults.top_k = static_cast<uint32_t>(source.top_k);
+    defaults.drums = source.drums;
+    defaults.style_guidance = source.style_guidance;
+    defaults.note_guidance = source.note_guidance;
+    defaults.drum_guidance = source.drum_guidance;
+    initialize(controls, MRT_GENERATION_CONTROLS_V1_MIN_SIZE, defaults);
+}
+
+void MRT_CALL generation_context_init(mrt_generation_context_v1 * context) {
+    mrt_generation_context_v1 defaults{};
+    defaults.channels = 2;
+    defaults.sample_rate = mrt::codec_sample_rate;
+    initialize(context, MRT_GENERATION_CONTEXT_V1_MIN_SIZE, defaults);
+}
+
+// The style and notes stay as they were.
+void apply_controls(mrt::GenerationControls & target, const mrt_generation_controls_v1 & source) {
+    if (source.size < MRT_GENERATION_CONTROLS_V1_MIN_SIZE || !valid_sampling(MRT_ROLE_ALL, source.top_k, source.temperature)) {
+        throw std::invalid_argument("invalid generation controls");
+    }
+    auto next = target;
+    next.temperature = source.temperature;
+    next.top_k = static_cast<int>(source.top_k);
+    next.drums = source.drums;
+    next.style_guidance = source.style_guidance;
+    next.note_guidance = source.note_guidance;
+    next.drum_guidance = source.drum_guidance;
+    mrt::generation_condition(next);  // Checks drums and the guidance ranges.
+    target = next;
+}
+
+void apply_notes(mrt::GenerationControls & target, const int32_t * notes, uint32_t count) {
+    if (!notes && !count) {
+        target.notes = mrt::free_notes();
+        return;
+    }
+    if (!notes || count != MRT_NOTE_COUNT_V1) throw std::invalid_argument("expected 128 note states");
+    auto next = target;
+    std::copy_n(notes, count, next.notes.begin());
+    mrt::generation_condition(next);
+    target = next;
+}
+
+void check_generator(const mrt_generator * generator) {
+    if (!generator) throw std::invalid_argument("missing generator");
+    if (generator->failed) throw std::runtime_error("generation failed; create a new generator");
+}
+
+mrt_status_v1 MRT_CALL generator_create(const mrt_context * context, const mrt_generation_controls_v1 * controls,
+                                        uint32_t seed, mrt_generator ** out, mrt_error_v1 * error) {
+    if (out) *out = nullptr;
+    return boundary(error, [&] {
+        if (!out || !context) throw std::invalid_argument("expected a context and somewhere to put the generator");
+        mrt::GenerationControls initial;
+        if (controls) apply_controls(initial, *controls);
+        auto settings = context->settings;
+        settings.sampling = {initial.temperature, initial.top_k, seed};
+        mrt::default_codec_precision(settings.backend);
+        auto generator = std::make_unique<mrt_generator>(settings, initial);
+        // Fill the model's window once, so the steady graphs exist before playback.
+        constexpr int warm_up_blocks = 48;
+        mrt::PCMFrame discarded;
+        generator->engine.start(initial);
+        for (int i = 0; i < warm_up_blocks; ++i) generator->engine.next(initial, discarded);
+        *out = generator.release();
+    });
+}
+
+void MRT_CALL generator_destroy(mrt_generator * generator) { delete generator; }
+
+mrt_status_v1 MRT_CALL generator_set_style(mrt_generator * generator, const int32_t * tokens, uint32_t count,
+                                           mrt_error_v1 * error) {
+    return boundary(error, [&] {
+        check_generator(generator);
+        generator->controls.style = checked_tokens(tokens, count);
+    });
+}
+
+mrt_status_v1 MRT_CALL generator_set_controls(mrt_generator * generator, const mrt_generation_controls_v1 * controls,
+                                              mrt_error_v1 * error) {
+    return boundary(error, [&] {
+        check_generator(generator);
+        if (!controls) throw std::invalid_argument("invalid generation controls");
+        apply_controls(generator->controls, *controls);
+    });
+}
+
+mrt_status_v1 MRT_CALL generator_start(mrt_generator * generator, const mrt_generation_context_v1 * context,
+                                       const int32_t * notes, uint32_t note_count, mrt_error_v1 * error) {
+    return boundary(error, [&] {
+        check_generator(generator);
+        std::vector<float> stereo;
+        if (context) {
+            if (context->size < MRT_GENERATION_CONTEXT_V1_MIN_SIZE) throw std::invalid_argument("invalid generation context");
+            stereo = input_pcm(context->audio, context->frames, context->channels, context->sample_rate);
+        }
+        apply_notes(generator->controls, notes, note_count);
+        generator->failed = true;
+        generator->engine.start(generator->controls, std::move(stereo));
+        generator->failed = false;
+        generator->started = true;
+    });
+}
+
+mrt_status_v1 MRT_CALL generator_next(mrt_generator * generator, const int32_t * notes, uint32_t note_count,
+                                      float * audio, uint32_t frames, mrt_stream_timing_v1 * timing, mrt_error_v1 * error) {
+    return boundary(error, [&] {
+        check_generator(generator);
+        if (!generator->started) throw std::invalid_argument("start the generator first");
+        if (!audio || frames != MRT_STREAM_BLOCK_FRAMES_V1 || (timing && timing->size < MRT_STREAM_TIMING_V1_MIN_SIZE)) {
+            throw std::invalid_argument("expected a buffer for one block");
+        }
+        apply_notes(generator->controls, notes, note_count);
+        mrt::PCMFrame block;
+        mrt::StreamTiming measured{};
+        generator->failed = true;
+        generator->engine.next(generator->controls, block, timing ? &measured : nullptr);
+        generator->failed = false;
+        std::copy(block.begin(), block.end(), audio);
+        if (timing) {
+            timing->encode_us = measured[0];
+            timing->generate_us = measured[1];
+            timing->decode_us = measured[2];
+        }
+    });
+}
+
+const mrt_generation_api_v1 generation_api{
+    sizeof(mrt_generation_api_v1), MRT_GENERATION_ABI_VERSION_1, generation_controls_init, generation_context_init,
+    generator_create, generator_destroy, generator_set_style, generator_set_controls, generator_start, generator_next
+};
+
 }  // namespace
 
 const mrt_api_v1 * MRT_CALL mrt_get_api(uint32_t abi_version) {
@@ -422,4 +571,8 @@ const mrt_api_v1 * MRT_CALL mrt_get_api(uint32_t abi_version) {
 
 const mrt_stream_api_v1 * MRT_CALL mrt_get_stream_api(uint32_t abi_version) {
     return abi_version == MRT_STREAM_ABI_VERSION_1 ? &stream_api : nullptr;
+}
+
+const mrt_generation_api_v1 * MRT_CALL mrt_get_generation_api(uint32_t abi_version) {
+    return abi_version == MRT_GENERATION_ABI_VERSION_1 ? &generation_api : nullptr;
 }

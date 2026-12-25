@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "generation.h"
 #include "model.h"
 #include "musiccoca.h"
 #include "offline.h"
@@ -38,6 +39,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using mrt::number;
 using mrt::parse_row;
+using mrt::parse_values;
 
 constexpr auto anticipation_frames = mrt::accompaniment_advance_frames;
 // Two codec startup frames, plus the pipe writes before processing its input.
@@ -52,10 +54,12 @@ void usage(std::ostream & out) {
         << "       mrt-generate --wav MODEL.gguf CODEC.gguf INPUT.wav OUTPUT.wav [options]\n"
         << "       mrt-generate --stream MODEL.gguf CODEC.gguf INPUT.wav OUTPUT.wav [--pace] [options]\n"
         << "       mrt-generate --stream MODEL.gguf CODEC.gguf - - [options]\n"
+        << "       mrt-generate --generate MRT2.gguf CODEC.gguf OUTPUT.wav --seconds S [options]\n"
+        << "       mrt-generate --generate MRT2.gguf CODEC.gguf - [--pace] [options]\n"
         << "  --backend cpu|cuda|vulkan|metal  GGML backend (default cpu)\n"
         << "  --threads N          CPU thread count (default 8)\n"
-        << "  --temperature T      Sampling temperature, 0 for greedy (default 1)\n"
-        << "  --top-k K            Top-k, 1 to 1024 (default 30)\n"
+        << "  --temperature T      Sampling temperature, 0 for greedy (default 1, or 1.3 with --generate)\n"
+        << "  --top-k K            Top-k, 1 to 1024 (default 30, or 40 with --generate)\n"
         << "  --seed N             Sampling seed (default 0)\n"
         << "  --stream-lead N      Pipe mode: deliver paired audio 0-5 frames early\n"
         << "  --stream-timing      Pipe mode: append previous tick's three uint32 LE stage times in microseconds\n"
@@ -77,7 +81,21 @@ void usage(std::ostream & out) {
         << "  --no-style-mapper    Keep the raw text embedding for style quantization\n"
 #endif
         << "  --guidance S,A,R     WAV mode: style, audio and role guidance (default 1.4,0.6,3.6)\n"
-        << "  --raw-timing         WAV mode: retain the model's 320 ms advance\n";
+        << "  --raw-timing         WAV mode: retain the model's 320 ms advance\n"
+        << "MRT2 generation (--generate):\n"
+        << "  --seconds S          Length, rounded up to 40 ms. Required for a WAV\n"
+        << "  --guidance S,N,D     Style, note and drum guidance, -1 to 7 (default 3,1,1)\n"
+        << "  --notes FILE         One note per line: start and duration in seconds, then MIDI pitch\n"
+        << "  --notes-only         Silence every pitch that is not held\n"
+        << "  --note-onsets        Strike notes when they start, instead of leaving that to the model\n"
+        << "  --drums on|off       Ask for drums, or for none\n"
+        << "  --continue WAV       Continue from the end of this audio\n"
+        << "  --pace               Generate in realtime and report missed deadlines\n"
+        << "  --buffer N           Blocks of 40 ms to stay ahead when paced (default 2)\n"
+        << "  --stats FILE         Per-block timings as CSV\n"
+        << "With - as the output, stereo 48 kHz s16le goes to stdout and stdin takes one command per line:\n"
+        << "  on PITCH, off PITCH, all-off, drums on|off|auto, notes-only on|off, note-onsets on|off,\n"
+        << "  guidance S,N,D, temperature T, top-k K, quit\n";
 }
 
 struct StylePrompt {
@@ -104,13 +122,59 @@ struct Options : mrt::Sampling {
     bool stream_timing = false;
     bool style_mapper = true;
     mrt::Guidance guidance;
+    // MRT2 generation.
+    double seconds = 0;
+    std::array<float, 3> strengths{3, 1, 1};
+    std::string notes_path;
+    std::string continue_path;
+    mrt::NoteOptions notes;
+    int drums = -1;
+    size_t buffer = 2;
 };
 
-Options options(int argc, char ** argv, int first, bool wav, bool stream) {
+std::array<float, 3> parse_strengths(const std::string & value) {
+    std::istringstream input(value);
+    std::array<float, 3> result{};
+    char comma1 = 0, comma2 = 0;
+    if (!(input >> result[0] >> comma1 >> result[1] >> comma2 >> result[2]) || comma1 != ',' || comma2 != ',' ||
+        !(input >> std::ws).eof()) {
+        throw std::runtime_error("guidance takes three numbers, such as 1.4,0.6,3.6");
+    }
+    return result;
+}
+
+int parse_drums(const std::string & value) {
+    if (value == "on") return 1;
+    if (value == "off") return 0;
+    if (value == "auto") return -1;
+    throw std::runtime_error("drums must be on, off or auto");
+}
+
+bool parse_switch(const std::string & name, const std::string & value) {
+    if (value != "on" && value != "off") throw std::runtime_error(name + " must be on or off");
+    return value == "on";
+}
+
+Options options(int argc, char ** argv, int first, bool wav, bool stream, bool generate) {
+    // Generation shares the style options with the WAV modes, but takes no input audio.
+    const bool accompany = wav;
+    wav = wav || generate;
     Options result;
+    if (generate) {
+        result.temperature = 1.3f;
+        result.top_k = 40;
+    }
     for (int i = first; i < argc; ++i) {
         const std::string flag = argv[i];
-        if (stream && flag == "--pace") {
+        if (generate && flag == "--notes-only") {
+            result.notes.only = true;
+            continue;
+        }
+        if (generate && flag == "--note-onsets") {
+            result.notes.onsets = true;
+            continue;
+        }
+        if ((stream || generate) && flag == "--pace") {
             result.pace = true;
             continue;
         }
@@ -118,7 +182,7 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
             result.stream_timing = true;
             continue;
         }
-        if (wav && flag == "--raw-timing") {
+        if (accompany && flag == "--raw-timing") {
             result.raw_timing = true;
             continue;
         }
@@ -140,29 +204,30 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         else if (flag == "--top-k") result.top_k = number<int>(value);
         else if (flag == "--seed") result.seed = number<uint32_t>(value);
         else if (wav && flag == "--guidance") {
-            std::istringstream strengths(value);
-            float style = 0, audio = 0, role = 0;
-            char comma1 = 0, comma2 = 0;
-            if (!(strengths >> style >> comma1 >> audio >> comma2 >> role) || comma1 != ',' || comma2 != ',' ||
-                !(strengths >> std::ws).eof()) {
-                throw std::runtime_error("--guidance takes STYLE,AUDIO,ROLE, such as 1.4,0.6,3.6");
+            result.strengths = parse_strengths(value);
+            if (accompany) {
+                result.guidance = mrt::guidance_bins(result.strengths[0], result.strengths[1], result.strengths[2]);
             }
-            result.guidance = mrt::guidance_bins(style, audio, role);
         }
+        else if (generate && flag == "--seconds") result.seconds = number<double>(value);
+        else if (generate && flag == "--notes") result.notes_path = value;
+        else if (generate && flag == "--drums") result.drums = parse_drums(value);
+        else if (generate && flag == "--continue") result.continue_path = value;
+        else if (generate && flag == "--buffer") result.buffer = number<size_t>(value);
         else if (stream && flag == "--stream-lead") result.stream_lead = number<size_t>(value);
         else if (!wav && flag == "--force-tokens") result.forced_path = value;
         else if (!wav && flag == "--logits") result.logits_path = value;
-        else if (!wav && flag == "--stats") result.stats_path = value;
+        else if (!accompany && flag == "--stats") result.stats_path = value;
         else if (wav && flag == "--style-tokens") result.style_path = value;
-        else if (wav && !stream && flag == "--prime-bars") result.priming.bars = number<unsigned>(value);
-        else if (wav && !stream && flag == "--prime-bpm") result.priming.bpm = number<double>(value);
-        else if (wav && !stream && flag == "--beats-per-bar") result.priming.beats_per_bar = number<unsigned>(value);
+        else if (accompany && !stream && flag == "--prime-bars") result.priming.bars = number<unsigned>(value);
+        else if (accompany && !stream && flag == "--prime-bpm") result.priming.bpm = number<double>(value);
+        else if (accompany && !stream && flag == "--beats-per-bar") result.priming.beats_per_bar = number<unsigned>(value);
         else if (wav && flag == "--prompt") result.prompts.push_back({value, false});
         else if (wav && flag == "--style-audio") result.prompts.push_back({value, true});
         else if (wav && flag == "--style-weights") result.style_weights = value;
-        else if (stream && flag == "--live-style") result.live_style = value;
+        else if ((stream || generate) && flag == "--live-style") result.live_style = value;
         else if (wav && flag == "--musiccoca") result.musiccoca = value;
-        else if (wav && flag == "--role") {
+        else if (accompany && flag == "--role") {
             const auto role = std::find(roles.begin(), roles.end(), value);
             if (role == roles.end()) {
                 throw std::runtime_error("invalid MRT3 role: " + value);
@@ -209,19 +274,6 @@ Options options(int argc, char ** argv, int first, bool wav, bool stream) {
         throw std::runtime_error("priming requires aligned WAV output");
     }
     return result;
-}
-
-void check_condition(const mrt::Conditioning & row, size_t line) {
-    constexpr int controls = mrt::style_levels + mrt::audio_levels;
-    constexpr int max_control[] = {6, 25, 20, 25};
-    for (size_t i = 0; i < row.size(); ++i) {
-        const int min = i <= controls ? -1 : 0;
-        const int max = i < controls ? mrt::codebook_size - 1 : max_control[i - controls];
-        if (row[i] < min || row[i] > max) {
-            throw std::runtime_error("conditioning row " + std::to_string(line)
-                                     + ", column " + std::to_string(i + 1) + " is out of range");
-        }
-    }
 }
 
 double seconds_since(Clock::time_point start) {
@@ -277,9 +329,8 @@ void run_tokens(const char * model_path, const char * frames_path, const Options
     size_t frame = 0;
     do {
         ++frame;
-        const auto condition = parse_row<mrt::Conditioning{}.size()>(
-            line, "conditioning row " + std::to_string(frame));
-        check_condition(condition, frame);
+        const auto row = "conditioning row " + std::to_string(frame);
+        const auto condition = parse_values(line, row, model.condition_size());
         mrt::Tokens override_tokens{};
         if (forced.is_open()) {
             if (!std::getline(forced, line)) {
@@ -294,9 +345,14 @@ void run_tokens(const char * model_path, const char * frames_path, const Options
         }
         mrt::FrameTiming timing;
         const auto frame_start = Clock::now();
-        const auto codes = generate_frame(model, condition, args, rng,
-            forced.is_open() ? &override_tokens : nullptr, logits_out.is_open() ? &logits_out : nullptr,
-            stats.is_open() ? &timing : nullptr);
+        mrt::Tokens codes;
+        try {
+            codes = generate_frame(model, condition.data(), condition.size(), args, rng,
+                forced.is_open() ? &override_tokens : nullptr, logits_out.is_open() ? &logits_out : nullptr,
+                stats.is_open() ? &timing : nullptr);
+        } catch (const std::invalid_argument & error) {
+            throw std::runtime_error(row + ": " + error.what());
+        }
         if (stats.is_open()) {
             const auto total = seconds_since(frame_start) * 1000.0;
             const auto accounted = timing.encoder_temporal_ms + timing.encoder_ms + timing.temporal_ms
@@ -500,9 +556,10 @@ private:
 };
 
 mrt::Conditioning wav_conditioning(const Options & args, const mrt::StyleTokens & style) {
-    const auto condition = mrt::accompaniment_condition(args.role, style, args.guidance);
-    check_condition(condition, 1);
-    return condition;
+    if (std::any_of(style.begin(), style.end(), [](int32_t code) { return code < -1 || code >= mrt::codebook_size; })) {
+        throw std::runtime_error("style codes must be -1 to 1023");
+    }
+    return mrt::accompaniment_condition(args.role, style, args.guidance);
 }
 
 void run_wav(const char * model_path, const char * codec_path, const char * input_path,
@@ -675,6 +732,236 @@ void run_stream(const char * model_path, const char * codec_path, const char * i
     }
 }
 
+std::vector<mrt::TimedNote> read_notes(const std::string & path) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("could not open the notes file: " + path);
+    std::vector<mrt::TimedNote> notes;
+    size_t row = 0;
+    for (std::string line; std::getline(input, line);) {
+        ++row;
+        std::istringstream fields(line);
+        if ((fields >> std::ws).eof() || fields.peek() == '#') continue;
+        mrt::TimedNote note;
+        if (!(fields >> note.start >> note.duration >> note.pitch) || !(fields >> std::ws).eof()) {
+            throw std::runtime_error(path + " line " + std::to_string(row) + ": expected start, duration and pitch");
+        }
+        notes.push_back(note);
+    }
+    return notes;
+}
+
+// What a player can change while MRT2 plays. A reader thread applies commands
+// from stdin, and the generator takes a copy for each block.
+class LiveControls {
+public:
+    explicit LiveControls(const Options & args) : options_(args.notes) {
+        controls_.temperature = args.temperature;
+        controls_.top_k = args.top_k;
+        controls_.drums = args.drums;
+        set_guidance(args.strengths);
+    }
+
+    // Returns false for quit.
+    bool apply(const std::string & line) {
+        std::istringstream fields(line);
+        std::string name, value, extra;
+        if (!(fields >> name)) return true;
+        fields >> value;
+        if (fields >> extra) throw std::runtime_error("unexpected text after " + name + " " + value);
+        if (name == "quit") return false;
+        if (name == "on") notes_.on(number<int>(value));
+        else if (name == "off") notes_.off(number<int>(value));
+        else if (name == "all-off") notes_.all_off();
+        else {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto next = controls_;
+            if (name == "drums") next.drums = parse_drums(value);
+            else if (name == "notes-only") options_.only = parse_switch(name, value);
+            else if (name == "note-onsets") options_.onsets = parse_switch(name, value);
+            else if (name == "temperature") next.temperature = number<float>(value);
+            else if (name == "top-k") next.top_k = number<int>(value);
+            else if (name == "guidance") {
+                const auto strengths = parse_strengths(value);
+                next.style_guidance = strengths[0];
+                next.note_guidance = strengths[1];
+                next.drum_guidance = strengths[2];
+            } else throw std::runtime_error("unknown command: " + name);
+            if (!std::isfinite(next.temperature) || next.temperature < 0 || next.top_k < 1 ||
+                next.top_k > mrt::codebook_size) {
+                throw std::runtime_error("invalid temperature or top-k");
+            }
+            mrt::generation_condition(next);  // Checks the guidance ranges.
+            controls_ = next;
+        }
+        return true;
+    }
+
+    mrt::GenerationControls next_block(const mrt::StyleTokens & style) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto result = controls_;
+        result.style = style;
+        result.notes = notes_.next_frame(options_);
+        return result;
+    }
+
+private:
+    void set_guidance(const std::array<float, 3> & strengths) {
+        controls_.style_guidance = strengths[0];
+        controls_.note_guidance = strengths[1];
+        controls_.drum_guidance = strengths[2];
+        mrt::generation_condition(controls_);
+    }
+
+    std::mutex mutex_;
+    mrt::GenerationControls controls_;
+    mrt::NoteOptions options_;
+    mrt::NoteTracker notes_;
+};
+
+struct LiveInput {
+    LiveControls controls;
+    std::atomic<bool> quit{false};
+    explicit LiveInput(const Options & args) : controls(args) {}
+};
+
+double percentile(std::vector<double> values, size_t percent) {
+    if (values.empty()) return 0;
+    const auto at = values.begin() + (values.size() - 1) * percent / 100;
+    std::nth_element(values.begin(), at, values.end());
+    return *at;
+}
+
+void write_pcm16(const mrt::PCMFrame & pcm) {
+    std::array<uint8_t, mrt::PCMFrame{}.size() * 2> bytes;
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        const auto value = std::clamp(pcm[i], -1.0f, 1.0f);
+        const auto sample = static_cast<uint16_t>(std::min(std::lround(value * 32768.0f), 32767L));
+        bytes[2 * i] = sample & 255;
+        bytes[2 * i + 1] = sample >> 8;
+    }
+    std::cout.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    std::cout.flush();
+}
+
+// Returns whether a thread may still be reading stdin.
+bool run_generate(const char * model_path, const char * codec_path, const char * output_path, const Options & args) {
+    const bool pipe = std::string(output_path) == "-";
+    if (!std::isfinite(args.seconds) || args.seconds < 0 || args.seconds > 86400 || (!pipe && args.seconds == 0)) {
+        throw std::runtime_error("--generate needs --seconds, up to 86400");
+    }
+    if (args.pace && args.buffer < 1) throw std::runtime_error("--buffer must be at least 1");
+    if (!pipe && std::filesystem::exists(output_path)) throw std::runtime_error("WAV output already exists");
+    if (!args.stats_path.empty() && std::filesystem::exists(args.stats_path)) {
+        throw std::runtime_error("stats output already exists: " + args.stats_path);
+    }
+    const auto frames = static_cast<size_t>(
+        std::ceil(args.seconds * mrt::codec_sample_rate / mrt::codec_frame_samples - 1e-6));
+    if (!pipe && !frames) throw std::runtime_error("--generate needs --seconds, up to 86400");
+    if (pipe && !frames && !args.notes_path.empty()) throw std::runtime_error("--notes needs --seconds");
+    mrt::default_codec_precision(args.backend);
+
+    std::vector<mrt::Notes> notes;
+    if (!args.notes_path.empty()) notes = mrt::note_frames(read_notes(args.notes_path), frames + 1, args.notes);
+    std::vector<float> context;
+    if (!args.continue_path.empty()) context = mrt::read_wav_48k(args.continue_path);
+    const auto input = std::make_shared<LiveInput>(args);
+    StyleControl style(args);
+    auto controls = [&](size_t frame) {
+        style.refresh();
+        auto result = input->controls.next_block(style.tokens());
+        if (!notes.empty()) result.notes = notes[frame];
+        return result;
+    };
+    const mrt::OfflineRender settings{model_path, codec_path, args.backend, args.threads, args};
+
+    if (!pipe && !args.pace && args.stats_path.empty()) {
+        const auto result = mrt::render_generation(settings, frames, controls, std::move(context));
+        report_generation(result.model_frames, result.generation_seconds);
+        const auto started = Clock::now();
+        mrt::write_wav_48k(output_path, result.stereo);
+        std::cerr << "SpectroStream decode and WAV write: " << result.decode_seconds + seconds_since(started) << " s\n";
+        return false;
+    }
+
+#ifdef _WIN32
+    if (pipe && _setmode(_fileno(stdout), _O_BINARY) < 0) {
+        throw std::runtime_error("could not configure the binary audio pipe");
+    }
+#endif
+    std::ofstream stats;
+    if (!args.stats_path.empty()) {
+        stats.open(args.stats_path);
+        stats << "frame,frame_ms,generate_ms,decode_ms\n";
+        if (!stats) throw std::runtime_error("could not open stats output");
+    }
+    mrt::GenerationStream stream(settings);
+    stream.start(controls(0), std::move(context));
+    if (pipe) {
+        std::cerr << "ready\n";
+        // Reading stdin cannot be interrupted, so the thread owns what it touches.
+        std::thread([input] {
+            for (std::string line; std::getline(std::cin, line);) {
+                try {
+                    if (!input->controls.apply(line)) {
+                        input->quit = true;
+                        return;
+                    }
+                } catch (const std::exception & error) {
+                    std::cerr << "Ignoring command: " << error.what() << '\n';
+                }
+            }
+        }).detach();
+    }
+
+    // Playback starts once the buffer is full. From then on each block has a
+    // deadline, and the generator never works further ahead than the buffer.
+    constexpr auto period = std::chrono::milliseconds(40);
+    std::vector<float> output;
+    std::vector<double> ticks;
+    Clock::time_point playback{};
+    size_t late = 0, frame = 0;
+    double max_late = 0;
+    for (; (!frames || frame < frames) && !input->quit; ++frame) {
+        if (args.pace && frame >= args.buffer) {
+            std::this_thread::sleep_until(playback + period * (static_cast<int64_t>(frame) - static_cast<int64_t>(args.buffer)));
+        }
+        mrt::PCMFrame pcm;
+        mrt::StreamTiming timing{};
+        const auto start = Clock::now();
+        stream.next(controls(frame + 1), pcm, &timing);
+        const auto ready = Clock::now();
+        const auto tick = std::chrono::duration<double, std::milli>(ready - start).count();
+        if (ticks.size() < 1000000) ticks.push_back(tick);
+        if (stats.is_open()) {
+            stats << frame + 1 << ',' << tick << ',' << timing[1] / 1000.0 << ',' << timing[2] / 1000.0 << '\n';
+        }
+        if (args.pace) {
+            if (frame + 1 == args.buffer) playback = ready;
+            if (frame >= args.buffer) {
+                const auto over = std::chrono::duration<double, std::milli>(
+                    ready - (playback + period * static_cast<int64_t>(frame))).count();
+                if (over > 0) ++late;
+                max_late = std::max(max_late, over);
+            }
+        }
+        if (pipe) {
+            write_pcm16(pcm);
+            if (!std::cout) break;  // The player closed the pipe.
+        } else {
+            output.insert(output.end(), pcm.begin(), pcm.end());
+        }
+    }
+    if (!pipe) mrt::write_wav_48k(output_path, output);
+    if (stats.is_open() && !stats.flush()) throw std::runtime_error("could not finish stats output");
+    std::cerr << frame << " blocks, p50 " << percentile(ticks, 50) << " ms, p95 " << percentile(ticks, 95)
+              << " ms, slowest " << percentile(ticks, 100) << " ms of 40 ms\n";
+    if (args.pace) {
+        std::cerr << late << '/' << (frame > args.buffer ? frame - args.buffer : 0) << " playback deadlines missed with "
+                  << args.buffer * period.count() << " ms buffered, " << max_late << " ms maximum lateness\n";
+    }
+    return pipe;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -684,15 +971,23 @@ int main(int argc, char ** argv) {
     }
     const bool stream = argc > 1 && std::string(argv[1]) == "--stream";
     const bool wav = argc > 1 && std::string(argv[1]) == "--wav";
-    const int first_option = wav || stream ? 6 : 3;
+    const bool generate = argc > 1 && std::string(argv[1]) == "--generate";
+    const int first_option = wav || stream ? 6 : generate ? 5 : 3;
     if (argc < first_option) {
         usage(std::cerr);
         return 2;
     }
     try {
-        const auto args = options(argc, argv, first_option, wav || stream, stream);
+        const auto args = options(argc, argv, first_option, wav || stream, stream, generate);
         if (stream) {
             run_stream(argv[2], argv[3], argv[4], argv[5], args);
+        } else if (generate) {
+            if (run_generate(argv[2], argv[3], argv[4], args)) {
+                // A normal exit would wait on stdin if its reader is blocked.
+                std::cout.flush();
+                std::cerr.flush();
+                std::_Exit(0);
+            }
         } else if (wav) {
             run_wav(argv[2], argv[3], argv[4], argv[5], args);
         } else {

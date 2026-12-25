@@ -12,13 +12,36 @@ from safetensors import safe_open
 import sequence_layers.jax as sl
 
 from magenta_rt.config import SILENT_SPECTROSTREAM_TOKENS
-from magenta_rt.jax.model import MagentaRTA2A
+from magenta_rt.jax.model import get_model_class
+
+
+def mrt3_conditions(rng, frames):
+    conditions = np.empty((frames, 24), dtype=np.int32)
+    conditions[:, :20] = rng.integers(0, 1024, (frames, 20))
+    conditions[0, :20] = -1
+    conditions[1, 12:20] = SILENT_SPECTROSTREAM_TOKENS[:8]
+    conditions[:, 20] = (np.arange(frames) % 8) - 1
+    conditions[:, 21:] = (12, 6, 23)
+    return conditions
+
+
+def mrt2_conditions(rng, frames):
+    """Style, 128 pitches, drums and three guidance bins, over their full ranges."""
+    conditions = np.empty((frames, 144), dtype=np.int32)
+    conditions[:, :12] = rng.integers(0, 1024, (frames, 12))
+    conditions[:, 12:140] = rng.integers(-1, 4, (frames, 128))
+    conditions[:, 140] = (np.arange(frames) % 3) - 1
+    conditions[:, 141:143] = rng.integers(0, 41, (frames, 2))
+    conditions[:, 143] = np.arange(frames) % 9
+    conditions[0, :141] = -1
+    return conditions
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--model", choices=("mrt3_base", "mrt2_base", "mrt2_small"), default="mrt3_base")
     parser.add_argument("--frames", type=int, default=55)
     args = parser.parse_args()
     if args.frames < 2:
@@ -26,18 +49,14 @@ def main():
     args.directory.mkdir(parents=True, exist_ok=True)
 
     rng = np.random.default_rng(43)
-    conditions = np.empty((args.frames, 24), dtype=np.int32)
-    conditions[:, :20] = rng.integers(0, 1024, (args.frames, 20))
-    conditions[0, :20] = -1
-    conditions[1, 12:20] = SILENT_SPECTROSTREAM_TOKENS[:8]
-    conditions[:, 20] = (np.arange(args.frames) % 8) - 1
-    conditions[:, 21:] = (12, 6, 23)
+    mrt3 = args.model == "mrt3_base"
+    conditions = (mrt3_conditions if mrt3 else mrt2_conditions)(rng, args.frames)
     targets = rng.integers(0, 1024, (args.frames, 12), dtype=np.int32)
     targets[0] = SILENT_SPECTROSTREAM_TOKENS[:12]
     np.savetxt(args.directory / "conditioning.txt", conditions, fmt="%d")
     np.savetxt(args.directory / "forced.txt", targets, fmt="%d")
 
-    config = MagentaRTA2A()
+    config = get_model_class(args.model)()
     config.compute_dtype = jnp.float32
     model = config.depthformer_config().make()
     with safe_open(args.checkpoint, framework="numpy") as source:
@@ -45,8 +64,9 @@ def main():
             tuple(name.split("/")[2:]): jnp.asarray(source.get_tensor(name))
             for name in source.keys() if name.startswith("params/depthformer/")
         })
-    conditions[:, :21] += 7
-    conditions[:, 21:] += 6
+    # The last three channels are guidance bins, which have no masked value.
+    conditions[:, :-3] += 7
+    conditions[:, -3:] += 6
     offsets = 6 + np.arange(12) * 1024
     targets += offsets
     inputs = sl.Sequence.from_values(jnp.asarray(conditions[None, ...]))

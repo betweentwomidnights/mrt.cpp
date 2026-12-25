@@ -106,7 +106,7 @@ Click **Start** in the app. The **local tick** meter measures inference work per
 
 ## build from source
 
-The `jam` folder uses the same iPlug2 fork and revision as sa3.cpp-iplug2-demo. The VST3s also need the VST3 SDK: `ci/jam-vst3-sdk.sh` fetches the pinned version into the iPlug2 checkout from Git Bash or a Mac terminal. One configure builds both products, as apps and VST3s, plus `mrt-jam-probe` and `mrt-jam-models`.
+The `jam` folder uses the same iPlug2 fork and revision as sa3.cpp-iplug2-demo. The VST3s also need the VST3 SDK: `ci/jam-vst3-sdk.sh` fetches the pinned version into the iPlug2 checkout from Git Bash or a Mac terminal. One configure builds both products and [MRT2Keys](#mrt2keys), as apps and VST3s, plus `mrt-jam-probe`, `mrt-keys-probe` and `mrt-jam-models`.
 
 On Windows, use Visual Studio 2022 with the Desktop development with C++ workload:
 
@@ -137,6 +137,29 @@ python3 ci/package-jam.py --build-dir build-jam --runtime-dir dist-plugin-runtim
 ```
 
 On a Mac it signs every library and bundle with the hardened runtime and the audio-input entitlement when `MRT_SIGN_IDENTITY` names a Developer ID Application identity, then notarizes the apps and VST3s with `MRT_NOTARY_KEY`, `MRT_NOTARY_KEY_ID` and `MRT_NOTARY_ISSUER` and staples the tickets. Without an identity it signs ad hoc, which only runs on the Mac that built it, or after clearing the quarantine flag.
+
+## MRT2Keys
+
+MRT2Keys is an instrument that plays Magenta RealTime 2 from MIDI, as a standalone app and a VST3. It is in development and isn't packaged or released yet. It has only been run on Windows.
+
+It looks for the runtime in `runtime` beside the module, or in `MRT_JAM_LOCAL_RUNTIME`. In a VST3 the module is under `Contents\x86_64-win`, and the runtime must be built with `MRT_PRIVATE_GGML`. It looks for models in `MRT_MODELS_DIR`, then the folder chosen with **models folder...**, which the app and the VST3 share, then `models` beside the module. That folder holds:
+
+- `magenta-realtime-2-base-Q8_0.gguf`, `magenta-realtime-2-base-Q4_K_M.gguf` or `magenta-realtime-2-small-Q8_0.gguf`
+- `spectrostream-mrt3-F32.gguf`
+- `resources/musiccoca/` with `spm.model`, `text_encoder.tflite`, `mapper.tflite` and `pretrained_vector_quantizer.tflite`
+
+Set the app or the host to 48 kHz. MRT2 ignores velocity.
+
+| Control | What it does |
+|---|---|
+| notes | **my notes only** silences every other pitch. **mrt2 joins in** lets MRT2 add its own |
+| attack | **as i play** strikes each note when you play it. **mrt2 phrases** leaves the attacks to MRT2 |
+| drums | off, on, or up to MRT2 |
+| pulse | strikes held notes again on the beat, which is what makes MRT2 keep a tempo. The app uses the tempo slider and the VST3 follows the host |
+| memory | MRT2 keeps the feel of the last 20 seconds. **forget** starts afresh, **count-in** starts from four silent bars of drums at the tempo, and **clip...** continues from a WAV file |
+| buffer | audio kept ready. Lower answers the keys sooner, until the **missed output blocks** count climbs |
+
+`mrt-keys-probe` plays the same engine from a built-in score without an audio device, writes the result to a WAV and reports missed blocks. `mrt-keys-probe --self-test` checks the note, pulse and clip handling without a GPU.
 
 ## releasing
 

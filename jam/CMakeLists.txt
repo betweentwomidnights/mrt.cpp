@@ -17,8 +17,8 @@ set(IPLUG_DEPLOY_PLUGINS OFF CACHE BOOL "" FORCE)
 include("${IPLUG2_DIR}/iPlug2.cmake")
 find_package(iPlug2 REQUIRED)
 
-# The stream, take recorder and model store both products share.
-add_library(mrt-jam-stream STATIC SparkStream.cpp LocalStream.cpp TakeRecorder.cpp ModelStore.cpp Platform.cpp Presets.cpp)
+# The stream, take recorder and model store the products share.
+add_library(mrt-jam-stream STATIC SparkStream.cpp LocalStream.cpp LocalRuntime.cpp KeysEngine.cpp TakeRecorder.cpp ModelStore.cpp Platform.cpp Presets.cpp)
 target_include_directories(mrt-jam-stream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ../include)
 if(WIN32)
   target_compile_definitions(mrt-jam-stream PRIVATE NOMINMAX)
@@ -33,8 +33,12 @@ add_subdirectory(demo)
 # MRTIPlug2Embedded: the app and VST3 that run MRT3 in their own process
 # through the bundled mrt-runtime and download their models from inside the UI.
 add_subdirectory(embedded)
+# MRT2Keys: the instrument that plays MRT2 from MIDI notes, in its own process.
+add_subdirectory(keys)
 
 add_executable(mrt-jam-probe Probe.cpp)
 target_link_libraries(mrt-jam-probe PRIVATE mrt-jam-stream)
 add_executable(mrt-jam-models ModelsTool.cpp)
 target_link_libraries(mrt-jam-models PRIVATE mrt-jam-stream)
+add_executable(mrt-keys-probe KeysProbe.cpp)
+target_link_libraries(mrt-keys-probe PRIVATE mrt-jam-stream)

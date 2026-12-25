@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the MRT3 forced-token parity fixture against the FP32 JAX reference."""
+"""Check an MRT2 or MRT3 forced-token parity fixture against the FP32 JAX reference."""
 
 import argparse
 from pathlib import Path

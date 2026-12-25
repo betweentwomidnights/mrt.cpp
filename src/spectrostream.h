@@ -30,6 +30,8 @@ public:
     // primed that side of the stream and produced no frame.
     bool encode_frame(const PCMFrame & input, InputCodes & output);
     bool decode_frame(const OutputCodes & input, PCMFrame & output);
+    // Forgets the frames both sides have streamed.
+    void reset();
 
 private:
     struct Impl;

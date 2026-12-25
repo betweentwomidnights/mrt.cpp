@@ -87,6 +87,36 @@ int main(void) {
     CHECK(stream_api->create(context, &future_stream.config, &stream, &error) == MRT_INVALID_ARGUMENT && !stream);
     CHECK(strstr(error.message, "style guidance"));
 
+    const mrt_generation_api_v1 *generation = mrt_get_generation_api(MRT_GENERATION_ABI_VERSION_1);
+    CHECK(generation && generation->size >= sizeof(*generation) && generation->abi_version == MRT_GENERATION_ABI_VERSION_1);
+    CHECK(!mrt_get_generation_api(0) && !mrt_get_generation_api(2));
+    struct { mrt_generation_controls_v1 controls; unsigned padding; } future_generation = {0};
+    future_generation.controls.size = sizeof(future_generation);
+    future_generation.padding = 0x12345678;
+    generation->controls_init(&future_generation.controls);
+    CHECK(future_generation.controls.size == sizeof(future_generation) && future_generation.padding == 0x12345678);
+    CHECK(future_generation.controls.temperature == 1.3f && future_generation.controls.top_k == 40 &&
+          future_generation.controls.drums == MRT_DRUMS_AUTO && future_generation.controls.style_guidance == 3 &&
+          future_generation.controls.note_guidance == 1 && future_generation.controls.drum_guidance == 1);
+    mrt_generation_context_v1 audio_context = {sizeof(audio_context)};
+    generation->context_init(&audio_context);
+    CHECK(!audio_context.audio && audio_context.channels == 2 && audio_context.sample_rate == 48000);
+    /* Bad controls are refused before anything loads. */
+    mrt_generator *generator = NULL;
+    future_generation.controls.note_guidance = 8;
+    CHECK(generation->create(context, &future_generation.controls, 0, &generator, &error) == MRT_INVALID_ARGUMENT && !generator);
+    CHECK(strstr(error.message, "note guidance"));
+    future_generation.controls.note_guidance = 5;
+    future_generation.controls.drums = 2;
+    CHECK(generation->create(context, &future_generation.controls, 0, &generator, &error) == MRT_INVALID_ARGUMENT && !generator);
+    CHECK(strstr(error.message, "drums"));
+    CHECK(generation->create(NULL, NULL, 0, &generator, &error) == MRT_INVALID_ARGUMENT && !generator);
+    CHECK(generation->start(NULL, NULL, NULL, 0, &error) == MRT_INVALID_ARGUMENT);
+    CHECK(generation->next(NULL, NULL, 0, NULL, 0, NULL, &error) == MRT_INVALID_ARGUMENT);
+    CHECK(generation->set_style(NULL, NULL, 0, &error) == MRT_INVALID_ARGUMENT);
+    CHECK(generation->set_controls(NULL, NULL, &error) == MRT_INVALID_ARGUMENT);
+    generation->destroy(NULL);
+
     mrt_render_request_v1 *request = &future.request;
     request->audio_guidance = 2.5f;
     CHECK(api->render(context, request, &result, &error) == MRT_INVALID_ARGUMENT);
