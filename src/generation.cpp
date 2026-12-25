@@ -12,7 +12,6 @@ namespace mrt {
 namespace {
 using Clock = std::chrono::steady_clock;
 
-constexpr float output_gain = 0.5f;
 constexpr double frames_per_second = static_cast<double>(codec_sample_rate) / codec_frame_samples;
 
 double seconds_since(Clock::time_point start) {
@@ -119,7 +118,8 @@ Notes NoteTracker::next_frame(NoteOptions options) {
         if (!held_[pitch] && !struck_[pitch]) {
             notes[pitch] = options.only ? note_off : note_free;
         } else if (options.onsets) {
-            notes[pitch] = struck_[pitch] ? note_onset : note_sustained;
+            // Sustaining lets sounds that decay stop within half a second.
+            notes[pitch] = struck_[pitch] ? note_onset : note_held;
         } else {
             notes[pitch] = note_held;
         }

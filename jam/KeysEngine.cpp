@@ -1,4 +1,5 @@
 #include "KeysEngine.h"
+#include "../src/count_in.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -12,7 +13,6 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
-#include <random>
 
 namespace mrtjam {
 namespace {
@@ -178,35 +178,9 @@ AudioClip readWavTail(const std::filesystem::path& path, double seconds) {
 }
 
 AudioClip countIn(double bpm, int bars) {
-  const double beatFrames = 60. / bpm * sampleRate;
-  const auto frames = static_cast<size_t>(std::llround(bars * 4 * beatFrames));
-  std::vector<double> mix(frames);
-  std::mt19937 random(0);
-  auto noise = [&] { return random() / 2147483648. - 1.; };
-  auto add = [&](double beat, double seconds, auto&& sample) {
-    const auto first = static_cast<size_t>(std::llround(beat * beatFrames));
-    const auto count = static_cast<size_t>(seconds * sampleRate);
-    for (size_t i = 0; i < count && first + i < frames; ++i) mix[first + i] += sample(static_cast<double>(i) / sampleRate);
-  };
-  constexpr double turn = 6.283185307179586;
-  for (int bar = 0; bar < bars; ++bar) {
-    for (const double beat : {0., 1.5, 2.})
-      add(4 * bar + beat, .25, [&](double t) { return .8 * std::sin(turn * (50 * t + 4 * (1 - std::exp(-30 * t)))) * std::exp(-14 * t); });
-    for (const double beat : {1., 3.})
-      add(4 * bar + beat, .25, [&](double t) { return (.6 * noise() + .3 * std::sin(turn * 190 * t)) * std::exp(-22 * t); });
-    for (int half = 0; half < 8; ++half) {
-      double before = 0;
-      add(4 * bar + half * .5, .05, [&](double t) {
-        const double now = noise(), high = now - before;
-        before = now;
-        return .2 * high * std::exp(-90 * t);
-      });
-    }
-  }
   AudioClip clip;
   clip.channels = 1;
-  clip.samples.resize(frames);
-  std::transform(mix.begin(), mix.end(), clip.samples.begin(), [](double value) { return static_cast<float>(std::clamp(.6 * value, -1., 1.)); });
+  clip.samples = mrt::count_in(bpm, bars, 4, sampleRate);
   return clip;
 }
 

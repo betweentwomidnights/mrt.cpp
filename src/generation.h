@@ -15,6 +15,7 @@
 namespace mrt {
 
 constexpr int note_count = 128;
+constexpr float output_gain = 0.5f;  // Headroom applied to everything MRT2 generates.
 using GenerationCondition = std::array<int32_t, style_levels + note_count + 4>;
 
 // What MRT2 can be told about a pitch in one frame.

@@ -48,7 +48,7 @@ int main() {
     auto notes = tracker.next_frame({});
     CHECK(notes[60] == note_held && notes[64] == note_held && notes[62] == note_free);
     notes = tracker.next_frame({true, true});
-    CHECK(notes[60] == note_sustained && notes[64] == note_off && notes[62] == note_off);
+    CHECK(notes[60] == note_held && notes[64] == note_off && notes[62] == note_off);
     tracker.on(60);
     CHECK(tracker.next_frame({false, true})[60] == note_onset);
     tracker.all_off();
@@ -59,8 +59,8 @@ int main() {
     // very short note still gets a frame.
     const auto frames = note_frames({{0, 0.52, 60}, {0.52, 0.08, 60}, {0.2, 0.001, 127}, {9, 1, 5}}, 20, {true, true});
     CHECK(frames.size() == 20);
-    CHECK(frames[0][60] == note_onset && frames[1][60] == note_sustained && frames[12][60] == note_sustained);
-    CHECK(frames[13][60] == note_onset && frames[14][60] == note_sustained && frames[15][60] == note_off);
+    CHECK(frames[0][60] == note_onset && frames[1][60] == note_held && frames[12][60] == note_held);
+    CHECK(frames[13][60] == note_onset && frames[14][60] == note_held && frames[15][60] == note_off);
     CHECK(frames[4][127] == note_off && frames[5][127] == note_onset && frames[6][127] == note_off);
     CHECK(frames[19][5] == note_off);
     // Overlapping notes on one pitch end with the later one.

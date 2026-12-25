@@ -71,7 +71,7 @@ build-cuda/bin/mrt-generate --generate models/magenta-realtime-2-base-Q8_0.gguf 
 | `--guidance S,N,D` | Style, note and drum guidance, each -1 to 7. The default is `3,1,1`. Style and notes move in steps of 0.2, and drums in steps of 1 |
 | `--notes FILE` | Notes to play, one per line: start and duration in seconds, then MIDI pitch |
 | `--notes-only` | Silence every pitch that is not held. Without it, the model may add its own |
-| `--note-onsets` | Strike each note when it starts. Without it, the model decides when a held note sounds again |
+| `--note-onsets` | Strike each note when it starts and hold it until it ends. Without it, the model also decides when notes are struck |
 | `--drums on\|off` | Ask for drums, or for none. The model decides if this is omitted |
 | `--continue WAV` | Continue from the end of this audio. The output holds only the new part |
 | `--temperature T`, `--top-k K` | Sampling, 1.3 and 40 by default |
