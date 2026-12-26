@@ -4,7 +4,7 @@ this is [magenta-realtime-3](https://github.com/magenta/magenta-realtime/tree/v3
 
 it runs faster than realtime on a 5070 laptop GPU with 8 GB of VRAM using the Q4_K_M model. each 40 ms block takes about 30 ms at p95 ([benchmarks](docs/BENCHMARKS.md#rtx-5070-laptop-gpu)).
 
-MRT3 plays along with your audio. MRT2 plays on its own from a prompt, notes or a clip to continue, offline or live, and `base` also keeps up on that laptop ([how to run it](docs/CLI.md#generate-with-mrt2), [benchmarks](docs/BENCHMARKS.md#mrt2)). MRT2 is command line only for now: the darius server and the plug-ins still need MRT3.
+MRT3 plays along with your audio. MRT2 plays on its own from a prompt, notes or a clip to continue, offline or live, and `base` also keeps up on that laptop ([how to run it](docs/CLI.md#generate-with-mrt2), [benchmarks](docs/BENCHMARKS.md#mrt2)). the darius server renders MRT2 from midi notes with [`/generate`](docs/OFFLINE.md#generate-with-mrt2), and [MRT2Keys](docs/JAM.md#mrt2keys) plays it from a midi keyboard, though you have to build that one yourself for now. gary4local and the MRTIPlug2 apps still use MRT3 only.
 
 this is mostly designed for downstream usage in [gary4local](https://github.com/betweentwomidnights/gary-localhost-installer), which runs it as the darius service. that server also supports MRTIPlug2Demo, the iPlug2 app in this repo, for live realtime jamming; MRTIPlug2Embedded does the same without a server. inside [gary4juce](https://github.com/betweentwomidnights/gary4juce), darius is used for offline accompaniment.
 
