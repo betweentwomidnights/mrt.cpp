@@ -39,7 +39,7 @@ constexpr double pulseBeats[]{0, 4, 2, 1, .5};
 
 // Layout, in points. The window grows by one row pitch for each style prompt.
 constexpr float left = 24, right = PLUG_WIDTH - 24, gutter = 12;
-constexpr float rowsTop = 516, rowPitch = 40, rowHeight = 30, keysHeight = 84;
+constexpr float rowsTop = 561, rowPitch = 42, rowHeight = 32, keysHeight = 90;
 
 int rowTag(int row, RowControl control) { return kRows + row * kRowControls + control; }
 
@@ -55,7 +55,7 @@ template <class Control> Control* at(const IRECT& bounds, Control* control) {
 }
 
 float keysTop(int visibleRows) { return rowsTop + rowPitch * visibleRows + 8; }
-float windowHeight(int visibleRows) { return keysTop(visibleRows) + keysHeight + 34; }
+float windowHeight(int visibleRows) { return keysTop(visibleRows) + keysHeight + 36; }
 
 std::string lower(std::string text) {
   std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -126,51 +126,51 @@ void MRT2Keys::layout(IGraphics& graphics) {
   g->LoadFont(font, ROBOTO_FN);
   g->AttachPanelBackground(Background());
   g->EnableMouseOver(true);
-  g->AttachControl(new Text(IRECT(left, 14, right, 44), PLUG_NAME, Label(22.f, COLOR_WHITE)));
-  g->AttachControl(at(IRECT(right - 228, 17, right - 58, 41), new MenuButton(
+  g->AttachControl(new Text(IRECT(left, 16, right, 50), PLUG_NAME, Label(22.f, COLOR_WHITE)));
+  g->AttachControl(at(IRECT(right - 260, 19, right - 66, 45), new MenuButton(
       [this](IPopupMenu& menu) { fillPresetMenu(menu); }, [this](int item) { choosePresetMenuItem(item); }, 12.f)), kPresetName)
       ->SetTooltip("Choose a preset. A preset holds the style prompts, note settings and sound controls.");
-  g->AttachControl(at(IRECT(right - 52, 17, right, 41), new Button([this](IControl*) { savePreset(); }, "save", Button::Icon::none, 12.f)))
+  g->AttachControl(at(IRECT(right - 60, 19, right, 45), new Button([this](IControl*) { savePreset(); }, "save", Button::Icon::none, 12.f)))
       ->SetTooltip("Save the style prompts, note settings and sound controls as a preset");
-  g->AttachControl(new Text(IRECT(left, 46, right, 66), "", Label(13.f, COLOR_WHITE)), kStatus);
-  g->AttachControl(new Text(IRECT(left, 66, right, 84), "", Label()), kMeter);
-  g->AttachControl(new IPanelControl(IRECT(left, 91, right, 92), FrameSoft()));
+  g->AttachControl(new Text(IRECT(left, 52, right, 74), "", Label(13.f, COLOR_WHITE)), kStatus);
+  g->AttachControl(new Text(IRECT(left, 75, right, 95), "", Label()), kMeter);
+  g->AttachControl(new IPanelControl(IRECT(left, 103, right, 104), FrameSoft()));
 
   // Model, device and where the files are.
-  g->AttachControl(at(column(100, 146, 4, 0), new Choice(kModel, "model")), kModelControl)
+  g->AttachControl(at(column(112, 162, 4, 0), new Choice(kModel, "model")), kModelControl)
       ->SetTooltip("Base sounds best, and Q4_K_M is the smaller download of it. Small is lighter on the GPU. Stop to change it.");
-  g->AttachControl(at(column(100, 146, 4, 1), new Choice(kDevice, "device")), kDeviceControl)
+  g->AttachControl(at(column(112, 162, 4, 1), new Choice(kDevice, "device")), kDeviceControl)
 #if defined(__APPLE__)
       ->SetTooltip("Metal runs on the GPU. CPU is too slow to play live.");
 #else
       ->SetTooltip("Auto tries CUDA, then Vulkan. CPU is too slow to play live.");
 #endif
-  g->AttachControl(new Text(IRECT(column(100, 146, 4, 2).L, 100, right, 116), "", Label(11.f, COLOR_WHITE)), kModelStatus);
-  g->AttachControl(at(column(118, 146, 4, 2), new Button([this](IControl*) {
+  g->AttachControl(new Text(IRECT(column(112, 162, 4, 2).L, 112, right, 112 + labelHeight), "", Label(11.f, COLOR_WHITE)), kModelStatus);
+  g->AttachControl(at(column(112 + labelPitch, 162, 4, 2), new Button([this](IControl*) {
     if (downloader_.busy()) downloader_.cancel();
     else if (!missing_.empty() && downloader_.start(models_, missing_)) modelError_.clear();
   }, "download", Button::Icon::none, 13.f)), kDownload)->SetTooltip("Download the missing files from Hugging Face into the models folder");
-  g->AttachControl(at(column(118, 146, 4, 3), new Button([this](IControl*) { chooseModels(); }, "folder...", Button::Icon::none, 13.f)), kModelsFolder)
+  g->AttachControl(at(column(112 + labelPitch, 162, 4, 3), new Button([this](IControl*) { chooseModels(); }, "folder...", Button::Icon::none, 13.f)), kModelsFolder)
       ->SetTooltip("Use another models folder, such as models/darius in gary4local's storage folder");
-  g->AttachControl(new IPanelControl(IRECT(left, 153, right, 154), FrameSoft()));
+  g->AttachControl(new IPanelControl(IRECT(left, 171, right, 172), FrameSoft()));
 
   // How MRT2 treats the keys.
-  g->AttachControl(at(column(162, 208, 3, 0), new Choice(kNotes, "notes")))
+  g->AttachControl(at(column(180, 230, 3, 0), new Choice(kNotes, "notes")))
       ->SetTooltip("Play only the keys you hold, or let MRT2 add its own notes around them");
-  g->AttachControl(at(column(162, 208, 3, 1), new Choice(kAttack, "attack")))
+  g->AttachControl(at(column(180, 230, 3, 1), new Choice(kAttack, "attack")))
       ->SetTooltip("Strike each note when you play it, or let MRT2 choose how the held notes are played");
-  g->AttachControl(at(column(162, 208, 3, 2), new Choice(kDrums, "drums")));
-  g->AttachControl(at(column(216, 262, 3, 0), new Choice(kPulse, "pulse")))
+  g->AttachControl(at(column(180, 230, 3, 2), new Choice(kDrums, "drums")));
+  g->AttachControl(at(column(239, 289, 3, 0), new Choice(kPulse, "pulse")))
       ->SetTooltip("Strike held notes again on the beat. MRT2 follows the tempo best with notes on every beat.");
   if (hostedPlugin)
-    g->AttachControl(new Text(column(216, 262, 3, 1), "", Label(13.f, COLOR_WHITE)), kTempoControl);
+    g->AttachControl(new Text(column(239, 289, 3, 1), "", Label(13.f, COLOR_WHITE)), kTempoControl);
   else
-    g->AttachControl(at(column(216, 262, 3, 1), new Slider(kTempo, "tempo")), kTempoControl)
+    g->AttachControl(at(column(239, 289, 3, 1), new Slider(kTempo, "tempo")), kTempoControl)
         ->SetTooltip("The tempo of the pulse and the count-in");
   // What MRT2 remembers, about the last 20 seconds.
-  const IRECT memory = column(216, 262, 3, 2);
-  g->AttachControl(new Text(memory.GetFromTop(16), "memory", Label()));
-  const IRECT buttons = memory.GetReducedFromTop(18);
+  const IRECT memory = column(239, 289, 3, 2);
+  g->AttachControl(new Text(memory.GetFromTop(labelHeight), "memory", Label()));
+  const IRECT buttons = memory.GetReducedFromTop(labelPitch);
   auto third = [&](int i) { return IRECT(buttons.L + i * (buttons.W() + 6) / 3, buttons.T, buttons.L + (i + 1) * (buttons.W() + 6) / 3 - 6, buttons.B); };
   g->AttachControl(at(third(0), new Button([this](IControl*) {
     notice_.clear();
@@ -184,8 +184,8 @@ void MRT2Keys::layout(IGraphics& graphics) {
   g->AttachControl(at(third(2), new Button([this](IControl*) { continueFromClip(); }, "clip...", Button::Icon::none, 11.f)), kClip)
       ->SetTooltip("Continue from the last 20 seconds of a WAV file");
 
-  g->AttachControl(at(column(274, 312, 2, 0), new Button([this](IControl*) { toggleTransport(); }, "start", Button::Icon::none, 15.f)), kTransport);
-  g->AttachControl(at(column(274, 312, 2, 1), new Button([this](IControl*) {
+  g->AttachControl(at(column(302, 343, 2, 0), new Button([this](IControl*) { toggleTransport(); }, "start", Button::Icon::none, 15.f)), kTransport);
+  g->AttachControl(at(column(302, 343, 2, 1), new Button([this](IControl*) {
     if (recorder_.phase() == TakePhase::recording) recorder_.finish();
     else if (engine_.phase() == Phase::live) {
       try {
@@ -195,10 +195,10 @@ void MRT2Keys::layout(IGraphics& graphics) {
       }
     }
   }, "record", Button::Icon::none, 15.f)), kRecord);
-  g->AttachControl(new IPanelControl(IRECT(left, 323, right, 324), FrameSoft()));
+  g->AttachControl(new IPanelControl(IRECT(left, 355, right, 356), FrameSoft()));
 
-  g->AttachControl(new Text(IRECT(left, 330, left + 60, 354), "sound", Label(16.f, COLOR_WHITE)));
-  g->AttachControl(new Text(IRECT(left + 62, 330, right, 354), "changes apply while you play. double-click a slider to reset it.", Label()));
+  g->AttachControl(new Text(IRECT(left, 363, left + 72, 389), "sound", Label(16.f, COLOR_WHITE)));
+  g->AttachControl(new Text(IRECT(left + 74, 363, right, 389), "changes apply while you play. double-click a slider to reset it.", Label()));
   struct SoundSlider { int param; const char* label; const char* tip; };
   static constexpr SoundSlider sound[]{
     {kStyleGuidance, "style guidance", "How firmly MRT2 follows the style prompts"},
@@ -210,18 +210,18 @@ void MRT2Keys::layout(IGraphics& graphics) {
     {kBuffer, "buffer", "Audio kept ready. Lower answers your keys sooner. Raise it if blocks are missed."},
   };
   for (int i = 0; i < 7; ++i) {
-    const auto bounds = i < 4 ? column(358, 402, 4, i) : column(410, 454, 4, i - 4);
+    const auto bounds = i < 4 ? column(393, 441, 4, i) : column(449, 497, 4, i - 4);
     g->AttachControl(at(bounds, new Slider(sound[i].param, sound[i].label)), i < 5 ? kSound + i : kNoTag)->SetTooltip(sound[i].tip);
   }
-  g->AttachControl(at(column(410, 454, 4, 3).GetReducedFromTop(18), new Button([g](IControl*) {
+  g->AttachControl(at(column(449, 497, 4, 3).GetReducedFromTop(labelPitch), new Button([g](IControl*) {
     for (int i = 0; i < 5; ++i) g->GetControlWithTag(kSound + i)->SetValueToDefault();
   }, "defaults", Button::Icon::none, 13.f)))->SetTooltip("Reset the guidance, temperature and top-k");
 
-  const float stylesTop = rowsTop - 39;
+  const float stylesTop = rowsTop - 41;
   g->AttachControl(new IPanelControl(IRECT(left, stylesTop - 9, right, stylesTop - 8), FrameSoft()));
-  g->AttachControl(new Text(IRECT(left, stylesTop + 2, left + 130, stylesTop + 26), "style prompts", Label(16.f, COLOR_WHITE)));
-  g->AttachControl(new Text(IRECT(left + 132, stylesTop + 2, right - 40, stylesTop + 26), "", Label()), kStyleHelp);
-  g->AttachControl(at(IRECT(right - 30, stylesTop, right, stylesTop + 28), new Button([this, g](IControl*) {
+  g->AttachControl(new Text(IRECT(left, stylesTop + 2, left + 154, stylesTop + 28), "style prompts", Label(16.f, COLOR_WHITE)));
+  g->AttachControl(new Text(IRECT(left + 156, stylesTop + 2, right - 42, stylesTop + 28), "", Label()), kStyleHelp);
+  g->AttachControl(at(IRECT(right - 32, stylesTop, right, stylesTop + 30), new Button([this, g](IControl*) {
     const auto first = std::find(styleVisible_.begin(), styleVisible_.end(), false);
     if (first == styleVisible_.end()) return;
     // A new row starts silent, so its prompt can be typed and then faded in.
@@ -267,8 +267,8 @@ void MRT2Keys::updateStyleRows(IGraphics& g) {
   for (int row = 0; row < maxStyles; ++row) {
     const float y = rowsTop + rowPitch * visible;
     const std::array<IRECT, kRowControls> bounds{{
-      {left, y, right - 186, y + rowHeight}, {right - 176, y, right - 72, y + rowHeight},
-      {right - 66, y, right - 36, y + rowHeight}, {right - 30, y, right, y + rowHeight}
+      {left, y, right - 212, y + rowHeight}, {right - 202, y, right - 76, y + rowHeight},
+      {right - 70, y, right - 38, y + rowHeight}, {right - 32, y, right, y + rowHeight}
     }};
     for (int control = 0; control < kRowControls; ++control) {
       auto* element = g.GetControlWithTag(rowTag(row, static_cast<RowControl>(control)));
@@ -283,7 +283,7 @@ void MRT2Keys::updateStyleRows(IGraphics& g) {
   const float height = windowHeight(visible);
   g.GetControlWithTag(kKeyboard)->SetRECT(IRECT(left, keysTop(visible), right, keysTop(visible) + keysHeight));
   g.GetControlWithTag(kKeyboard)->OnResize();
-  g.GetControlWithTag(kFooter)->SetTargetAndDrawRECTs(IRECT(left, height - 26, right, height - 8));
+  g.GetControlWithTag(kFooter)->SetTargetAndDrawRECTs(IRECT(left, height - 28, right, height - 8));
   if (g.Height() != height) g.Resize(PLUG_WIDTH, static_cast<int>(height), g.GetDrawScale());
   g.GetControl(0)->SetTargetAndDrawRECTs(g.GetBounds());
   g.SetAllControlsDirty();

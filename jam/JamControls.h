@@ -15,6 +15,15 @@ using namespace igraphics;
 inline constexpr const char* font = "Roboto-Regular";
 inline constexpr float corner = 4.f;
 
+// A product's config.h can enlarge all the text. The sizes in the code are
+// before scaling, and the strips that hold small labels grow with them.
+#ifndef JAM_TEXT_SCALE
+#define JAM_TEXT_SCALE 1.f
+#endif
+inline constexpr float textScale = JAM_TEXT_SCALE;
+inline constexpr float labelHeight = 16.f * textScale;
+inline constexpr float labelPitch = 18.f * textScale;
+
 inline IColor Background() { return IColor(255, 0, 0, 0); }
 inline IColor PanelDark() { return IColor(255, 8, 8, 8); }
 inline IColor Frame() { return IColor(255, 68, 68, 68); }
@@ -27,7 +36,7 @@ inline IColor ButtonFill() { return IColor(255, 16, 16, 16); }
 inline IColor DisabledFill() { return IColor(255, 12, 12, 12); }
 
 inline IText Label(float size = 11.f, const IColor& color = TextDim(), EAlign align = EAlign::Near) {
-  return IText(size, color, font, align, EVAlign::Middle);
+  return IText(size * textScale, color, font, align, EVAlign::Middle);
 }
 
 // The longest start of text that fits in width, marked with dots when cut.
@@ -189,8 +198,8 @@ private:
     return result;
   }
 
-  IRECT labelRect() const { return mRECT.GetFromTop(16.f); }
-  IRECT boxRect() const { return mRECT.GetReducedFromTop(18.f); }
+  IRECT labelRect() const { return mRECT.GetFromTop(labelHeight); }
+  IRECT boxRect() const { return mRECT.GetReducedFromTop(labelPitch); }
 
   bool fits(IGraphics& g, const IRECT& box, int count) const {
     if (count < 2 || count > 3) return false;
@@ -222,7 +231,7 @@ public:
     if (label_.empty()) {
       g.DrawText(Label(11.f, enabled ? COLOR_WHITE : TextFaint(), EAlign::Far), shown.c_str(), mRECT.GetFromRight(valueWidth));
     } else {
-      const IRECT top = mRECT.GetFromTop(16.f);
+      const IRECT top = mRECT.GetFromTop(labelHeight);
       g.DrawText(Label(11.f, enabled ? TextDim() : TextFaint()), label_.c_str(), top);
       g.DrawText(Label(11.f, enabled ? COLOR_WHITE : TextFaint(), EAlign::Far), shown.c_str(), top);
     }
@@ -253,11 +262,11 @@ public:
   }
 
 private:
-  static constexpr float valueWidth = 38.f;
+  static constexpr float valueWidth = 38.f * textScale;
 
   IRECT trackRect() const {
     if (label_.empty()) return mRECT.GetReducedFromRight(valueWidth + 6.f).GetHPadded(-7.f);
-    return mRECT.GetReducedFromTop(18.f).GetHPadded(-7.f);
+    return mRECT.GetReducedFromTop(labelPitch).GetHPadded(-7.f);
   }
 
   void setFrom(float x) {
