@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "score.h"
 #include "stream.h"
+#include "transcribe.h"
 #include "wav.h"
 
 #include "httplib.h"
@@ -326,6 +327,7 @@ public:
         worker_ = std::thread([this] { work(); });
     }
 
+    const mrt::Transcriber transcriber{env("MRT_TRANSCRIBER"), env("MRT_TRANSCRIPTION_MODEL"), backend == "cpu"};
     ~StyleWorker() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -770,6 +772,41 @@ int main(int argc, char **argv) {
         Paths paths;
         const int limit = max_seconds();
         OfflineEndpoint offline(paths, limit);
+    // The notes in a recording, ready to send to /generate.
+    void transcribe(const httplib::Request &request, httplib::Response &response, RenderProgress &) {
+        if (!paths_.transcriber.available()) throw std::invalid_argument("darius has no transcriber installed");
+        const auto doc = parse(request.body);
+        auto *root = yyjson_doc_get_root(doc.get());
+        auto *audio = yyjson_obj_get(root, "audio_data");
+        auto *tempo = yyjson_obj_get(root, "bpm");
+        const double bpm = tempo ? number(tempo) : 0;
+        if (!(bpm >= 30 && bpm <= 300)) throw std::invalid_argument("bpm must be between 30 and 300");
+        if (!yyjson_is_str(audio)) throw std::invalid_argument("audio_data is not base64");
+        const auto stereo = mrt::decode_wav_stereo(decode_base64({yyjson_get_str(audio), yyjson_get_len(audio)}), mrt::codec_sample_rate);
+        const double seconds = static_cast<double>(stereo.size() / 2) / mrt::codec_sample_rate;
+        if (stereo.empty()) throw std::invalid_argument("there is no audio to transcribe");
+        if (seconds > max_seconds_) throw std::invalid_argument("darius transcribes at most " + std::to_string(max_seconds_) + " seconds");
+        const auto heard = mrt::transcribe(paths_.transcriber, stereo, bpm);
+
+        MutableJson result(yyjson_mut_doc_new(nullptr), yyjson_mut_doc_free);
+        auto *out = yyjson_mut_obj(result.get());
+        yyjson_mut_doc_set_root(result.get(), out);
+        yyjson_mut_obj_add_real(result.get(), out, "seconds", seconds);
+        yyjson_mut_obj_add_real(result.get(), out, "bpm", bpm);
+        const auto add = [&](const char *name, const std::vector<mrt::BeatNote> &notes) {
+            auto *list = yyjson_mut_obj_add_arr(result.get(), out, name);
+            for (const auto &note : notes) {
+                auto *item = yyjson_mut_arr_add_obj(result.get(), list);
+                yyjson_mut_obj_add_real(result.get(), item, "beat", note.beat);
+                yyjson_mut_obj_add_real(result.get(), item, "beats", note.beats);
+                yyjson_mut_obj_add_int(result.get(), item, "pitch", note.pitch);
+            }
+        };
+        add("melody", heard.melody);
+        add("chords", heard.chords);
+        response.set_content(write_json(result.get()), "application/json");
+    }
+
         std::atomic<bool> busy{false};
         RenderProgress progress;
         httplib::Server server;
@@ -779,12 +816,13 @@ int main(int argc, char **argv) {
                 "\",\"busy\":" + (busy ? "true" : "false") +
                 ",\"models\":[{\"id\":\"base\",\"label\":\"MRT3 base\"}],\"offline\":true,\"live\":true" +
                 ",\"generateModels\":" + generation_models(paths) +
+                ",\"transcribes\":" + (paths.transcriber.available() ? "true" : "false") +
                 ",\"maxSeconds\":" + std::to_string(limit) +
                 progress.member() + "}", "application/json");
         });
         server.Get("/props", [&](const auto &, auto &response) { response.set_content(props(), "application/json"); });
-        const auto offline_post = [&](const char *path, auto operation) {
-            server.Post(path, [&, operation](const httplib::Request &request, httplib::Response &response) {
+        const auto offline_post = [&](const char *path, auto operation, const char *failure) {
+            server.Post(path, [&, operation, failure](const httplib::Request &request, httplib::Response &response) {
                 if (!local_origin(request)) { response.status = 403; return; }
                 const Reservation reservation(busy);
                 if (!reservation) { response.status = 503; return; }
@@ -796,12 +834,13 @@ int main(int argc, char **argv) {
                 } catch (const std::exception &exception) {
                     response.status = 500;
                     std::cerr << exception.what() << '\n';
-                    response.set_content("darius could not render this audio", "text/plain");
+                    response.set_content(failure, "text/plain");
                 }
             });
         };
-        offline_post("/render", &OfflineEndpoint::render);
-        offline_post("/generate", &OfflineEndpoint::generate);
+        offline_post("/render", &OfflineEndpoint::render, "darius could not render this audio");
+        offline_post("/generate", &OfflineEndpoint::generate, "darius could not render this audio");
+        offline_post("/transcribe", &OfflineEndpoint::transcribe, "darius could not transcribe this audio");
         server.WebSocket("/stream", [&](const httplib::Request &request, httplib::ws::WebSocket &socket) {
             if (!local_origin(request)) { socket.close(httplib::ws::CloseStatus::PolicyViolation); return; }
             const Reservation reservation(busy);

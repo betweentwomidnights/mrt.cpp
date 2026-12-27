@@ -89,6 +89,27 @@ MRT2 has no tempo input. For MIDI with drums or a groove, send `"pulse": 1` and 
 
 The pulse strikes held chords again, so leave it out for pads that should ring. A continuation takes its tempo from the recording. Sparse single notes, such as a slow solo piano line, can come out very quiet.
 
+## Notes from a recording
+
+`POST /transcribe` turns a recording into notes for `/generate`. MRT2 mostly ignores the harmony of audio it continues from, but follows notes closely, so this is the way to have it play along with a recording.
+
+It runs `yue2-transcribe` from [yue2.cpp](https://github.com/betweentwomidnights/yue2.cpp) with the SheetSage2 model, neither of which darius includes. Set `MRT_TRANSCRIBER` to the program and `MRT_TRANSCRIPTION_MODEL` to the GGUF. darius looks for them on each request, so they can be added while it runs, and `/health` has `"transcribes": true` when both are there. No yuey server is needed.
+
+Send `audio_data`, a WAV in base64, and its `bpm`. The reply has the notes in beats at that tempo:
+
+```json
+{
+  "seconds": 32.0,
+  "bpm": 120.0,
+  "melody": [{"beat": 0.5, "beats": 0.5, "pitch": 75}],
+  "chords": [{"beat": 0.0, "beats": 4.0, "pitch": 36}]
+}
+```
+
+Join the two lists, or pick one, for `notes`. The melody is one line, sung or played. Chords are voiced from their names over a bass note, not as the recording voiced them, and struck again in every bar. Drums and other parts are not transcribed. Notes snap to a quarter of a beat where they were heard, so a wrong guess at the tempo by SheetSage2 does not move them.
+
+`/transcribe` shares the inference reservation and the `MRT_MAX_SECONDS` limit, but reports no `progress`. With `MRT_BACKEND=cpu` the transcriber uses the CPU too. Otherwise it picks its own device.
+
 ## Eight bars at 84 BPM
 
 All three Spark comparisons returned 1,097,143 samples per channel. Two bars prepended 274,286 samples and four bars prepended 548,571. Both primed versions had accompaniment in the opening 320 ms, which was silent in the zero-bar version because of the normal model advance. Priming remains opt-in while the musical results are compared.
