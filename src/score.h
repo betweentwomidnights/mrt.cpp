@@ -2,6 +2,7 @@
 
 #include "generation.h"
 
+#include <functional>
 #include <vector>
 
 // Renders MRT2 from notes written in beats, as a DAW keeps them.
@@ -13,11 +14,24 @@ struct BeatNote {
     int pitch = 0;
 };
 
+// A value that changes over a render, linear between its points and flat past
+// either end. Two points on one beat are a jump.
+struct CurvePoint {
+    double beat = 0;
+    double value = 0;
+};
+using Curve = std::vector<CurvePoint>;
+
+// Throws invalid_argument unless the points are in order, from beat 0 on.
+void validate_curve(const Curve & curve);
+double curve_at(const Curve & curve, double beat);
+
 struct ScoreRender {
     GenerationControls controls;  // Its notes are replaced by the ones below.
     std::vector<BeatNote> notes;  // Without any, MRT2 chooses what to play.
     NoteOptions note_options{true, true};
-    double bpm = 0;               // Notes, the pulse and the count-in need it.
+    std::function<StyleTokens(double beat)> style_at;  // Replaces the controls' style, asked once a frame in order.
+    double bpm = 0;               // Notes, a changing style, the pulse and the count-in need it.
     int beats_per_bar = 4;
     // MRT2 has no tempo input. These two keep it with the notes.
     double pulse = 0;             // Strike held notes again on every multiple of this many beats. 0 for never.

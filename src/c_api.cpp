@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -22,6 +23,16 @@ struct mrt_context {
     std::string musiccoca_directory;
 #ifdef MRT_HAS_MUSICCOCA
     std::unique_ptr<mrt::MusicCoCa> musiccoca;
+    // Changing a weight does not run the text encoder again.
+    std::map<std::pair<uint32_t, std::string>, mrt::StyleEmbedding> embeddings;
+
+    const mrt::StyleEmbedding & embed(const std::string & text, uint32_t seed) {
+        const auto found = embeddings.find({seed, text});
+        if (found != embeddings.end()) return found->second;
+        if (!musiccoca) musiccoca = std::make_unique<mrt::MusicCoCa>(musiccoca_directory);
+        if (embeddings.size() >= 32) embeddings.clear();
+        return embeddings.emplace(std::make_pair(seed, text), musiccoca->embed_text(text, seed)).first->second;
+    }
 #endif
 };
 
@@ -228,8 +239,7 @@ mrt::StyleTokens encode_prompts(mrt_context & context, const mrt_prompt_v1 * pro
             throw std::invalid_argument("invalid style prompt");
         }
         if (prompt.weight == 0) continue;
-        if (!context.musiccoca) context.musiccoca = std::make_unique<mrt::MusicCoCa>(context.musiccoca_directory);
-        embeddings.push_back(context.musiccoca->embed_text(prompt.text, seed));
+        embeddings.push_back(context.embed(prompt.text, seed));
         weights.push_back(prompt.weight);
     }
     return embeddings.empty() ? result : context.musiccoca->blend(embeddings, weights);
