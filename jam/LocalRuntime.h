@@ -32,8 +32,9 @@ public:
       throw std::runtime_error("Local MRT runtime needs " + std::string(symbol) + " V" + std::to_string(version));
     return result;
   }
-private:
+  // Null when the library has no such symbol.
   void* find(const char* symbol) const;
+private:
   void* handle_ = nullptr;
 };
 

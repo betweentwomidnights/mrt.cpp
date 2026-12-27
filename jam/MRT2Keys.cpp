@@ -19,7 +19,7 @@ using namespace mrtjam;
 using ui::PromptField;
 
 namespace {
-enum Tags { kStatus = 1, kMeter, kPresetName, kModelStatus, kModelControl, kDeviceControl, kTempoControl,
+enum Tags { kStatus = 1, kMeter, kPresetName, kModelStatus, kDownload, kModelsFolder, kModelControl, kDeviceControl, kTempoControl,
             kTransport, kRecord, kForget, kCountIn, kClip, kAddStyle, kStyleHelp, kFooter, kKeyboard, kSound,
             kRows = kSound + (kTopK - kStyleGuidance + 1) };
 enum RowControl { kPromptField, kWeightSlider, kDice, kRemoveStyle, kRowControls };
@@ -31,11 +31,7 @@ constexpr bool hostedPlugin = false;
 #endif
 constexpr int stateVersion = 1;
 
-constexpr const char* modelNames[]{"Base Q8_0", "Base Q4_K_M", "Small Q8_0"};
-constexpr const char* modelFiles[]{"magenta-realtime-2-base-Q8_0.gguf", "magenta-realtime-2-base-Q4_K_M.gguf",
-                                   "magenta-realtime-2-small-Q8_0.gguf"};
-constexpr const char* codecFile = "spectrostream-mrt3-F32.gguf";
-constexpr const char* musiccocaFolder = "resources/musiccoca";
+constexpr const char* modelNames[]{"Base Q8_0", "Base Q4_K_M", "Small Q8_0"}; // in the order of Mrt2
 
 // The choices a preset saves, besides the sound sliders.
 constexpr int presetChoices[]{kNotes, kAttack, kDrums, kPulse};
@@ -142,7 +138,7 @@ void MRT2Keys::layout(IGraphics& graphics) {
 
   // Model, device and where the files are.
   g->AttachControl(at(column(100, 146, 4, 0), new Choice(kModel, "model")), kModelControl)
-      ->SetTooltip("Base sounds best. Small is lighter on the GPU. Stop to change it.");
+      ->SetTooltip("Base sounds best, and Q4_K_M is the smaller download of it. Small is lighter on the GPU. Stop to change it.");
   g->AttachControl(at(column(100, 146, 4, 1), new Choice(kDevice, "device")), kDeviceControl)
 #if defined(__APPLE__)
       ->SetTooltip("Metal runs on the GPU. CPU is too slow to play live.");
@@ -150,9 +146,12 @@ void MRT2Keys::layout(IGraphics& graphics) {
       ->SetTooltip("Auto tries CUDA, then Vulkan. CPU is too slow to play live.");
 #endif
   g->AttachControl(new Text(IRECT(column(100, 146, 4, 2).L, 100, right, 116), "", Label(11.f, COLOR_WHITE)), kModelStatus);
-  g->AttachControl(at(column(118, 146, 4, 2).Union(column(118, 146, 4, 3)), new Button([this](IControl*) { chooseModels(); },
-      "models folder...", Button::Icon::none, 13.f)))
-      ->SetTooltip("Choose the folder with the MRT2 models, the SpectroStream codec and resources/musiccoca");
+  g->AttachControl(at(column(118, 146, 4, 2), new Button([this](IControl*) {
+    if (downloader_.busy()) downloader_.cancel();
+    else if (!missing_.empty() && downloader_.start(models_, missing_)) modelError_.clear();
+  }, "download", Button::Icon::none, 13.f)), kDownload)->SetTooltip("Download the missing files from Hugging Face into the models folder");
+  g->AttachControl(at(column(118, 146, 4, 3), new Button([this](IControl*) { chooseModels(); }, "folder...", Button::Icon::none, 13.f)), kModelsFolder)
+      ->SetTooltip("Use another models folder, such as models/darius in gary4local's storage folder");
   g->AttachControl(new IPanelControl(IRECT(left, 153, right, 154), FrameSoft()));
 
   // How MRT2 treats the keys.
@@ -353,11 +352,12 @@ void MRT2Keys::toggleTransport() {
     engine_.stop();
     return;
   }
-  if (!rateOkay_ || !missingModel_.empty()) return;
+  if (!rateOkay_ || !missing_.empty() || downloader_.busy()) return;
   try {
     KeysOptions options;
     options.runtime = runtimeDirectory();
-    options.models = {modelFile(), models_ / codecFile, models_ / std::filesystem::u8path(musiccocaFolder)};
+    const auto model = modelFiles(static_cast<Mrt2>(GetParam(kModel)->Int())).back();
+    options.models = {models_ / std::filesystem::u8path(model.localPath), codecPath(models_), musiccocaPath(models_)};
     options.backend = lower(GetParam(kDevice)->GetDisplayText(GetParam(kDevice)->Int()));
     options.seed = std::random_device{}();
     engine_.start(std::move(options));
@@ -381,19 +381,17 @@ void MRT2Keys::continueFromClip() {
   });
 }
 
-std::filesystem::path MRT2Keys::modelFile() const { return models_ / modelFiles[GetParam(kModel)->Int()]; }
-
 void MRT2Keys::findModels() {
   checkedModel_ = GetParam(kModel)->Int();
-  auto missing = [&](const std::filesystem::path& folder) -> std::string {
+  const auto files = modelFiles(static_cast<Mrt2>(checkedModel_));
+  auto missing = [&](const std::filesystem::path& folder) {
+    std::vector<ModelFile> list;
     std::error_code error;
-    for (const char* file : {modelFiles[checkedModel_], codecFile, "resources/musiccoca/spm.model", "resources/musiccoca/text_encoder.tflite",
-                             "resources/musiccoca/mapper.tflite", "resources/musiccoca/pretrained_vector_quantizer.tflite"})
-      if (!std::filesystem::is_regular_file(folder / std::filesystem::u8path(file), error)) return file;
-    return {};
+    for (const auto& file : files)
+      if (!std::filesystem::is_regular_file(folder / std::filesystem::u8path(file.localPath), error)) list.push_back(file);
+    return list;
   };
-  // An explicit choice wins, even when it lacks a file, so the message names
-  // the folder the person chose.
+  // An explicit choice wins, even when it lacks a file.
   try {
     models_ = environmentPath("MRT_MODELS_DIR");
     if (models_.empty()) {
@@ -403,11 +401,12 @@ void MRT2Keys::findModels() {
     }
     if (models_.empty()) {
       models_ = moduleDirectory() / "models";
-      if (!missing(models_).empty()) models_ = applicationDataDirectory(PLUG_NAME) / "models";
+      if (!missing(models_).empty()) models_ = modelsDirectory(PLUG_NAME);
     }
-    missingModel_ = missing(models_);
+    missing_ = missing(models_);
   } catch (const std::exception& error) {
-    missingModel_ = error.what();
+    missing_ = files;
+    modelError_ = error.what();
   }
 }
 
@@ -424,6 +423,7 @@ void MRT2Keys::chooseModels() {
       file << chosen.Get() << '\n';
       if (!file.flush()) throw std::runtime_error("Could not save the models folder");
       notice_.clear();
+      modelError_.clear();
     } catch (const std::exception& error) {
       notice_ = error.what();
     }
@@ -555,7 +555,14 @@ void MRT2Keys::OnIdle() {
       break;
     }
   }
+  bool downloaded = false;
+  std::string outcome;
+  if (downloader_.takeResult(downloaded, outcome)) {
+    modelError_ = downloaded ? std::string{} : outcome;
+    findModels();
+  }
   if (GetParam(kModel)->Int() != checkedModel_) findModels();
+  const bool downloading = downloader_.busy();
 
   auto* g = GetUI();
   if (!g || !g->GetControlWithTag(kFooter)) return;
@@ -565,7 +572,7 @@ void MRT2Keys::OnIdle() {
   const bool live = phase == Phase::live;
   std::string status = "ready to play on this computer";
   const char* button = "start";
-  if (!missingModel_.empty()) status = "choose the folder with your MRT2 models to start";
+  if (!missing_.empty()) status = downloading ? "downloading the models..." : "download the MRT2 models to start, or choose a folder that has them";
   if (!rateOkay_) status = hostedPlugin ? "set the host's sample rate to 48 kHz" : "select 48 kHz in File > Preferences";
   if (phase == Phase::connecting) { status = "loading MRT2..."; button = "cancel"; }
   if (phase == Phase::closing) status = "stopping...";
@@ -587,9 +594,18 @@ void MRT2Keys::OnIdle() {
   static_cast<Text*>(g->GetControlWithTag(kMeter))->SetStr(meters);
 
   const auto folder = utf8(models_);
-  setText(*g, kModelStatus, missingModel_.empty() ? "models ready" : "missing " + utf8(std::filesystem::u8path(missingModel_).filename()),
-          missingModel_.empty() ? ui::Green() : COLOR_WHITE);
-  g->GetControlWithTag(kModelStatus)->SetTooltip(folder.c_str());
+  int64_t needed = 0;
+  for (const auto& file : missing_) needed += file.bytes;
+  setText(*g, kModelStatus, downloading ? downloader_.status() : !modelError_.empty() ? modelError_ : missing_.empty() ? "models ready" :
+          std::string(modelNames[checkedModel_]) + " needs " + humanBytes(needed) + " from Hugging Face",
+          !downloading && !modelError_.empty() ? ui::Red() : !downloading && missing_.empty() ? ui::Green() : COLOR_WHITE);
+  g->GetControlWithTag(kModelStatus)->SetTooltip(("Models are in " + folder).c_str());
+  auto* download = static_cast<ui::Button*>(g->GetControlWithTag(kDownload));
+  const auto downloadLabel = downloading ? std::string("cancel") : missing_.empty() ? "downloaded" : "download " + humanBytes(needed);
+  download->SetLabel(downloadLabel.c_str());
+  download->SetActive(downloading);
+  download->SetDisabled(!downloading && (missing_.empty() || !idle || models_.empty()));
+  g->GetControlWithTag(kModelsFolder)->SetDisabled(!idle || downloading);
   if (hostedPlugin) {
     char text[48];
     std::snprintf(text, sizeof(text), "%.1f bpm from the host", tempo());
@@ -598,8 +614,9 @@ void MRT2Keys::OnIdle() {
   auto* transport = static_cast<ui::Button*>(g->GetControlWithTag(kTransport));
   transport->SetLabel(button);
   transport->SetActive(live);
-  transport->SetDisabled(phase == Phase::closing || (idle && (!rateOkay_ || !missingModel_.empty())));
-  for (const int tag : {kModelControl, kDeviceControl}) g->GetControlWithTag(tag)->SetDisabled(!idle);
+  transport->SetDisabled(phase == Phase::closing || (idle && (!rateOkay_ || !missing_.empty() || downloading)));
+  g->GetControlWithTag(kModelControl)->SetDisabled(!idle || downloading);
+  g->GetControlWithTag(kDeviceControl)->SetDisabled(!idle);
   for (const int tag : {kForget, kCountIn, kClip}) g->GetControlWithTag(tag)->SetDisabled(!live || engine_.restarting());
   auto* record = static_cast<ui::Button*>(g->GetControlWithTag(kRecord));
   record->SetLabel(take == TakePhase::recording ? "finish take" : take == TakePhase::saving ? "saving take..." : "record");

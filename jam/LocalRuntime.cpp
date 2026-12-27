@@ -77,6 +77,7 @@ LocalRuntime::LocalRuntime(const std::filesystem::path& directory, const Runtime
   // GGML then discovers the already loaded module beside mrt-runtime.dll. A
   // backend whose driver is missing fails to load, which only rules it out.
   // The plug-in's runtime names them mrt-<ggml commit>-ggml-cuda.dll.
+  bool cuda = false;
   std::error_code ignoredError;
   for (const auto& entry : std::filesystem::directory_iterator(directory, ignoredError)) {
     const auto name = entry.path().filename().wstring();
@@ -89,7 +90,9 @@ LocalRuntime::LocalRuntime(const std::filesystem::path& directory, const Runtime
     if (!backend || !entry.is_regular_file(ignoredError)) continue;
     auto library = std::make_unique<Library>();
     std::string ignored;
-    if (library->open(entry.path(), ignored)) acceleration_.push_back(std::move(library));
+    if (!library->open(entry.path(), ignored)) continue;
+    if (const auto count = reinterpret_cast<int (*)()>(library->find("ggml_backend_cuda_get_device_count"))) cuda = cuda || count() > 0;
+    acceleration_.push_back(std::move(library));
   }
 #endif
 
@@ -100,7 +103,13 @@ LocalRuntime::LocalRuntime(const std::filesystem::path& directory, const Runtime
 #else
   const char* platformDefault = "cuda";
 #endif
-  for (const auto& candidate : candidateBackends(backend.empty() ? platformDefault : backend)) {
+  auto candidates = candidateBackends(backend.empty() ? platformDefault : backend);
+#if defined(_WIN32)
+  // A context only opens its device when it is first used, so creating one
+  // can't tell auto that CUDA is missing.
+  if (!cuda && candidates.size() > 1) candidates.erase(candidates.begin());
+#endif
+  for (const auto& candidate : candidates) {
     mrt_context_config_v1 config{sizeof(config)};
     offline->context_config_init(&config);
     config.model_path = modelPath.c_str();

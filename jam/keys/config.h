@@ -1,8 +1,8 @@
 #pragma once
 #define PLUG_NAME "MRT2Keys"
 #define PLUG_MFR "the collabage patch"
-#define PLUG_VERSION_HEX 0x00000100
-#define PLUG_VERSION_STR "0.1.0"
+#define PLUG_VERSION_HEX 0x00000800
+#define PLUG_VERSION_STR "0.8.0"
 #define PLUG_UNIQUE_ID 'MR2k'
 #define PLUG_MFR_ID 'Tcpa'
 #define PLUG_URL_STR "https://github.com/betweentwomidnights/mrt.cpp"

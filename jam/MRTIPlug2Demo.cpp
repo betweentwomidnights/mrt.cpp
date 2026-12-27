@@ -181,7 +181,7 @@ MRTIPlug2Demo::MRTIPlug2Demo(const InstanceInfo& info) : Plugin(info, MakeConfig
     g->AttachControl(new ProgressBar(), kModelProgress)->SetTargetAndDrawRECTs(column(122, 146, 3, 1));
     g->AttachControl(at(column(118, 146, 3, 2), new Button([this](IControl*) {
       if (downloader_.busy()) downloader_.cancel();
-      else if (missing_ > 0 && !models_.empty() && downloader_.start(models_, quant())) modelMessage_.clear();
+      else if (missing_ > 0 && !models_.empty() && downloader_.start(models_, modelFiles(quant()))) modelMessage_.clear();
     }, "download", Button::Icon::none, 13.f)), kDownload);
     g->AttachControl(new IPanelControl(IRECT(left, 153, right, 154), FrameSoft()));
 #endif
@@ -582,7 +582,7 @@ Quant MRTIPlug2Demo::quant() const { return GetParam(kQuant)->Int() == 1 ? Quant
 void MRTIPlug2Demo::refreshModels() {
   checkedQuant_ = GetParam(kQuant)->Int();
   try {
-    missing_ = models_.empty() ? 1 : missingBytes(models_, quant());
+    missing_ = models_.empty() ? 1 : missingBytes(models_, modelFiles(quant()));
   } catch (const std::exception& error) {
     missing_ = 1;
     modelMessage_ = error.what();

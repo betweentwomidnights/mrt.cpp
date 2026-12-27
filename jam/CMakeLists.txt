@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MRTIPlug2Demo VERSION 0.7.0 LANGUAGES C CXX)
+project(MRTIPlug2Demo VERSION 0.8.0 LANGUAGES C CXX)
 if(NOT WIN32 AND NOT APPLE)
   message(FATAL_ERROR "MRTIPlug2Demo builds for Windows and macOS")
 endif()
@@ -33,7 +33,8 @@ add_subdirectory(demo)
 # MRTIPlug2Embedded: the app and VST3 that run MRT3 in their own process
 # through the bundled mrt-runtime and download their models from inside the UI.
 add_subdirectory(embedded)
-# MRT2Keys: the instrument that plays MRT2 from MIDI notes, in its own process.
+# MRT2Keys: the instrument that plays MRT2 from MIDI notes, in its own process
+# through the same runtime. It downloads its models too.
 add_subdirectory(keys)
 
 add_executable(mrt-jam-probe Probe.cpp)
