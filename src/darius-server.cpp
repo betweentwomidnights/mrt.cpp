@@ -329,6 +329,12 @@ struct Paths {
     const std::string mrt2_small = generation_model("small");
     const mrt::Transcriber transcriber{env("MRT_TRANSCRIBER"), env("MRT_TRANSCRIPTION_MODEL"), backend == "cpu"};
 
+    // MRT2 runs without MRT3, so MRT3 may not be there.
+    bool has_mrt3() const {
+        std::error_code ignored;
+        return std::filesystem::is_regular_file(model, ignored);
+    }
+
     // The MRT2 checkpoints /generate can use, best first.
     std::vector<std::array<std::string, 3>> generation_models() const {
         std::vector<std::array<std::string, 3>> found;
@@ -599,6 +605,10 @@ void run_live(httplib::ws::WebSocket & socket, const Paths &paths) {
     if (yyjson_obj_get(root, "priming")) throw std::invalid_argument("priming is available for offline renders");
     const auto model = string(yyjson_obj_get(root, "model"));
     if (!model.empty() && model != "base") throw std::invalid_argument("choose an available model");
+    if (!paths.has_mrt3()) {
+        socket.send(std::string("{\"type\":\"error\",\"message\":\"darius has no MRT3 model yet\"}"));
+        return;
+    }
     const bool live = yyjson_obj_get(root, "styles") != nullptr;
     auto styles = live ? live_styles(yyjson_obj_get(root, "styles")) : legacy_styles(root);
     const auto lead = yyjson_is_true(yyjson_obj_get(root, "earlyOutput")) ? mrt::max_stream_lead : 0;
@@ -675,6 +685,7 @@ public:
         auto *root = yyjson_doc_get_root(doc.get());
         const auto model = string(yyjson_obj_get(root, "model"));
         if (!model.empty() && model != "base") throw std::invalid_argument("choose an available model");
+        if (!paths_.has_mrt3()) throw std::invalid_argument("darius has no MRT3 model yet");
         const auto styles = yyjson_obj_get(root, "styles") ? live_styles(yyjson_obj_get(root, "styles")) : legacy_styles(root);
         mrt::WavExtent source;
         auto audio = mrt::decode_wav_stereo(request.body, mrt::codec_sample_rate, &source);
@@ -867,7 +878,8 @@ int main(int argc, char **argv) {
         server.Get("/health", [&](const auto &, auto &response) {
             response.set_content(std::string("{\"service\":\"darius\",\"version\":\"") + MRT_RUNTIME_VERSION +
                 "\",\"busy\":" + (busy ? "true" : "false") +
-                ",\"models\":[{\"id\":\"base\",\"label\":\"MRT3 base\"}],\"offline\":true,\"live\":true" +
+                ",\"models\":" + (paths.has_mrt3() ? "[{\"id\":\"base\",\"label\":\"MRT3 base\"}]" : "[]") +
+                ",\"offline\":true,\"live\":true" +
                 ",\"generateModels\":" + generation_models(paths) + ",\"styleCurves\":true" +
                 ",\"transcribes\":" + (paths.transcriber.available() ? "true" : "false") +
                 ",\"maxSeconds\":" + std::to_string(limit) +

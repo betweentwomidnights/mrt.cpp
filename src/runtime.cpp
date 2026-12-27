@@ -99,10 +99,27 @@ void load_backends() {
     });
 }
 
+namespace {
+// Laptops with two GPUs can list the integrated one as Vulkan0, and the order
+// changes with what else the process has loaded. Plain vulkan means the first
+// discrete GPU, or Vulkan0 when there is none.
+std::string discrete_vulkan() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        const auto device = ggml_backend_dev_get(i);
+        const std::string_view registry = ggml_backend_reg_name(ggml_backend_dev_backend_reg(device));
+        if (registry == "Vulkan" && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU) return ggml_backend_dev_name(device);
+    }
+    return {};
+}
+}
+
 Backend open_backend(const std::string & name, int threads) {
-    const auto device_name = std::string(backend_device_name(name));
+    auto device_name = std::string(backend_device_name(name));
     if (device_name.empty()) throw std::invalid_argument("invalid GGML backend: " + name);
     load_backends();
+    if (name == "vulkan") {
+        if (auto discrete = discrete_vulkan(); !discrete.empty()) device_name = std::move(discrete);
+    }
     Backend backend(ggml_backend_init_by_name(device_name.c_str(), nullptr), ggml_backend_free);
     if (!backend) {
         throw std::runtime_error("GGML backend unavailable: " + name);
