@@ -1,19 +1,20 @@
-# MRTIPlug2Demo and MRTIPlug2Embedded
+# MRTIPlug2Demo, MRTIPlug2Embedded and MRT2Keys
 
-Two iPlug2 products for live MRT3 accompaniment share the `jam` folder. They play along with a guitar or any other input, and differ in where MRT3 runs.
+Three iPlug2 products share the `jam` folder. MRTIPlug2Demo and MRTIPlug2Embedded are live MRT3 accompaniment: they play along with a guitar or any other input, and differ in where MRT3 runs. MRT2Keys is an instrument that plays MRT2 from MIDI.
 
-| Product | Formats | Where MRT3 runs | Needs |
+| Product | Formats | Where the model runs | Needs |
 |---|---|---|---|
 | **MRTIPlug2Demo** | standalone app and VST3 | a darius server, by default the one gary4local runs on port 8008 | gary4local, or another darius server |
 | **MRTIPlug2Embedded** | standalone app and VST3 | inside the app or the DAW, through the bundled `mrt-runtime` | nothing else: it downloads its models itself |
+| **[MRT2Keys](#mrt2keys)** | standalone app and VST3 | inside the app or the DAW, through the bundled `mrt-runtime` | a MIDI keyboard or track: it downloads its models itself |
 
-The MRTIPlug2Embedded VST3 loads MRT3 and GGML inside the DAW, beside every other plug-in. Its runtime names each GGML library after the ggml commit, such as `mrt-3957decb-ggml-base.dll`, so it never shares another plug-in's GGML. sa3.cpp's iPlug2 demo names its own the same way. Each instance loads its own copy of MRT3 onto the GPU, so use one at a time. Both products build for Windows x64 and Apple Silicon Macs (macOS 14 or later).
+The MRTIPlug2Embedded and MRT2Keys VST3s load their model and GGML inside the DAW, beside every other plug-in. Their runtime names each GGML library after the ggml commit, such as `mrt-3957decb-ggml-base.dll`, so they never share another plug-in's GGML. sa3.cpp's iPlug2 demo names its own the same way. Each instance loads its own copy of the model onto the GPU, so use one at a time. All three products build for Windows x64 and Apple Silicon Macs (macOS 14 or later).
 
 ## downloads
 
 Releases tagged `mrtiplug2-v<version>` on the [releases page](https://github.com/betweentwomidnights/mrt.cpp/releases) carry:
 
-Choose one archive for your host format and, for MRTIPlug2Embedded on Windows, your GPU. Vulkan runs on any recent NVIDIA, AMD or Intel GPU. CUDA is for NVIDIA GPUs and carries the NVIDIA CUDA runtime, so it is far larger. Each archive holds the one thing to install or run, a `README.txt` and a `licenses` folder.
+Choose one archive for your host format and, for MRTIPlug2Embedded or MRT2Keys on Windows, your GPU. Vulkan runs on any recent NVIDIA, AMD or Intel GPU. CUDA is for NVIDIA GPUs and carries the NVIDIA CUDA runtime, so it is far larger. Each archive holds the one thing to install or run, a `README.txt` and a `licenses` folder.
 
 | Archive | Contents |
 |---|---|
@@ -21,9 +22,11 @@ Choose one archive for your host format and, for MRTIPlug2Embedded on Windows, y
 | `MRTIPlug2Embedded-<version>-win-cuda-vst3.zip` | `MRTIPlug2Embedded.vst3`, with the CUDA and Vulkan runtime inside (about 750 MB) |
 | `MRTIPlug2Embedded-<version>-win-vulkan-standalone.zip` | `MRTIPlug2Embedded.exe` and its `runtime` folder, Vulkan |
 | `MRTIPlug2Embedded-<version>-win-cuda-standalone.zip` | the same with CUDA |
+| `MRT2Keys-<version>-win-{vulkan,cuda}-{vst3,standalone}.zip` | the same four archives for MRT2Keys |
 | `MRTIPlug2Demo-<version>-win-vst3.zip` | `MRTIPlug2Demo.vst3` |
 | `MRTIPlug2Demo-<version>-win-standalone.zip` | `MRTIPlug2Demo.exe` |
 | `MRTIPlug2Embedded-<version>-macos-arm64.zip` | `MRTIPlug2Embedded.app` and `MRTIPlug2Embedded.vst3` with the Metal runtime inside, signed and notarized |
+| `MRT2Keys-<version>-macos-arm64.zip` | `MRT2Keys.app` and `MRT2Keys.vst3` with the Metal runtime inside, signed and notarized |
 | `MRTIPlug2Demo-<version>-macos-arm64.zip` | `MRTIPlug2Demo.app` and `MRTIPlug2Demo.vst3`, signed and notarized |
 
 To install a VST3, copy the `.vst3` into `C:\Program Files\Common Files\VST3` on Windows, or `~/Library/Audio/Plug-Ins/VST3` on a Mac, and rescan plug-ins. Everything the plug-in needs is inside it.
@@ -53,7 +56,7 @@ Hover over the strip's status to see the folder. The downloads use the system `c
 
 Everything else works as in MRTIPlug2Demo below, except that the checkpoint is always the MRT3 base model. Takes save to `Music/MRTIPlug2Embedded`.
 
-`mrt-jam-models` downloads and checks the same files from the command line, the same way the app does. Without arguments it fills the app's own folder. `--q8` fetches Q8_0, and `--dir <folder>` puts the files elsewhere.
+`mrt-jam-models` downloads and checks the same files from the command line, the same way the app does. Without arguments it fills the app's own folder. `--q8` fetches Q8_0, `--mrt2-base-q8`, `--mrt2-base-q4` and `--mrt2-small` fetch MRT2Keys' models into its folder, and `--dir <folder>` puts the files elsewhere.
 
 ## MRTIPlug2Demo
 
@@ -106,7 +109,7 @@ Click **Start** in the app. The **local tick** meter measures inference work per
 
 ## build from source
 
-The `jam` folder uses the same iPlug2 fork and revision as sa3.cpp-iplug2-demo. The VST3s also need the VST3 SDK: `ci/jam-vst3-sdk.sh` fetches the pinned version into the iPlug2 checkout from Git Bash or a Mac terminal. One configure builds both products and [MRT2Keys](#mrt2keys), as apps and VST3s, plus `mrt-jam-probe`, `mrt-keys-probe` and `mrt-jam-models`.
+The `jam` folder uses the same iPlug2 fork and revision as sa3.cpp-iplug2-demo. The VST3s also need the VST3 SDK: `ci/jam-vst3-sdk.sh` fetches the pinned version into the iPlug2 checkout from Git Bash or a Mac terminal. One configure builds all three products, as apps and VST3s, plus `mrt-jam-probe`, `mrt-keys-probe` and `mrt-jam-models`.
 
 On Windows, use Visual Studio 2022 with the Desktop development with C++ workload:
 
@@ -128,9 +131,9 @@ cmake --build build-jam
 open build-jam/out/MRTIPlug2Demo.app
 ```
 
-The apps and VST3s land in `build-jam/out`. A freshly built MRTIPlug2Embedded has no runtime beside it, so set `MRT_JAM_LOCAL_RUNTIME` as above, or package it.
+The apps and VST3s land in `build-jam/out`. A freshly built MRTIPlug2Embedded or MRT2Keys has no runtime beside it, so set `MRT_JAM_LOCAL_RUNTIME` as above, or package it.
 
-`ci/package-jam.py` packages both products from a build. MRTIPlug2Embedded ships a darius runtime built from the same checkout with `MRT_PRIVATE_GGML`, which gives the GGML libraries their private names. Darius's own release archives keep the plain names gary4local expects, so they can't be used. Build the runtime first with the darius packaging script, as the [MRTIPlug2 workflow](../.github/workflows/mrtiplug2.yml) does: on Windows, configure as `release-windows.yml` does plus `-DMRT_PRIVATE_GGML=ON`, build, and run `ci/package-windows.ps1` (`ci/build-ggml-cuda.ps1 -PrivateGgml` builds the matching ggml-cuda); on a Mac, run `ci/package-macos.py --private-ggml`. Both write `darius-<version>-<platform>-plugin*.zip` archives and their checksums. `package-jam.py` checks that they come from this commit and have no plainly named GGML library, puts the runtime inside each MRTIPlug2Embedded bundle (`runtime\` beside the module on Windows, in a VST3 under `Contents\x86_64-win`; `Contents/Resources/runtime` on macOS, where GGML finds its Metal kernels beside its own dylib), and loads each copy once to check its C ABI and version:
+`ci/package-jam.py` packages the products from a build. MRTIPlug2Embedded and MRT2Keys ship a darius runtime built from the same checkout with `MRT_PRIVATE_GGML`, which gives the GGML libraries their private names. Darius's own release archives keep the plain names gary4local expects, so they can't be used. Build the runtime first with the darius packaging script, as the [MRTIPlug2 workflow](../.github/workflows/mrtiplug2.yml) does: on Windows, configure as `release-windows.yml` does plus `-DMRT_PRIVATE_GGML=ON`, build, and run `ci/package-windows.ps1` (`ci/build-ggml-cuda.ps1 -PrivateGgml` builds the matching ggml-cuda); on a Mac, run `ci/package-macos.py --private-ggml`. Both write `darius-<version>-<platform>-plugin*.zip` archives and their checksums. `package-jam.py` checks that they come from this commit and have no plainly named GGML library, puts the runtime inside each of their bundles (`runtime\` beside the module on Windows, in a VST3 under `Contents\x86_64-win`; `Contents/Resources/runtime` on macOS, where GGML finds its Metal kernels beside its own dylib), and loads each copy once to check its C ABI and version:
 
 ```sh
 python3 ci/package-jam.py --build-dir build-jam --runtime-dir dist-plugin-runtime --output-dir dist-jam
@@ -140,13 +143,14 @@ On a Mac it signs every library and bundle with the hardened runtime and the aud
 
 ## MRT2Keys
 
-MRT2Keys is an instrument that plays Magenta RealTime 2 from MIDI, as a standalone app and a VST3. It is in development and isn't packaged or released yet. It has only been run on Windows.
+MRT2Keys is an instrument that plays Magenta RealTime 2 from MIDI, as a standalone app and a VST3. In a DAW, put it on a MIDI track. It builds for Apple Silicon too, but we've only played it on Windows, so we don't know yet which Macs keep up.
 
-It looks for the runtime in `runtime` beside the module, or in `MRT_JAM_LOCAL_RUNTIME`. In a VST3 the module is under `Contents\x86_64-win`, and the runtime must be built with `MRT_PRIVATE_GGML`. It looks for models in `MRT_MODELS_DIR`, then the folder chosen with **models folder...**, which the app and the VST3 share, then `models` beside the module. That folder holds:
+Pick a **model** and click **download** the first time. The files come from Hugging Face at pinned revisions and are checked and resumed the way [MRTIPlug2Embedded's](#mrtiplug2embedded) are:
 
-- `magenta-realtime-2-base-Q8_0.gguf`, `magenta-realtime-2-base-Q4_K_M.gguf` or `magenta-realtime-2-small-Q8_0.gguf`
-- `spectrostream-mrt3-F32.gguf`
-- `resources/musiccoca/` with `spm.model`, `text_encoder.tflite`, `mapper.tflite` and `pretrained_vector_quantizer.tflite`
+- `magenta-realtime-2-base-Q8_0.gguf` (2.7 GB), `magenta-realtime-2-base-Q4_K_M.gguf` (1.7 GB) or `magenta-realtime-2-small-Q8_0.gguf` (310 MB) from [`thepatch/Magenta-RealTime-2-GGUF`](https://huggingface.co/thepatch/Magenta-RealTime-2-GGUF/tree/cb62ae9f625d50c84f3a0be24fc318cd8b47deb9)
+- the SpectroStream codec and MusicCoCa files MRT3 uses too (830 MB)
+
+They go to `%LOCALAPPDATA%\MRT2Keys\models` on Windows and `~/Library/Application Support/MRT2Keys/models` on a Mac. **folder...** picks another folder, which the app and the VST3 share. If gary4local already has darius's models, point it at `models/darius` in gary4local's storage folder and only the MRT2 file is left to download. `MRT_MODELS_DIR` overrides both. The runtime comes from `runtime` beside the module, or from `MRT_JAM_LOCAL_RUNTIME`.
 
 Set the app or the host to 48 kHz. MRT2 ignores velocity.
 
@@ -163,4 +167,4 @@ Set the app or the host to 48 kHz. MRT2 ignores velocity.
 
 ## releasing
 
-The [MRTIPlug2 workflow](../.github/workflows/mrtiplug2.yml) builds and packages both apps for Windows and macOS on pull requests that touch them. The apps release on their own tags, `mrtiplug2-v<version>`, which must match `PLUG_VERSION_STR` in `jam/demo/config.h` and `jam/embedded/config.h`. The darius workflows skip those tags, and the MRTIPlug2 workflow skips darius's `v<version>` tags. Publishing an `mrtiplug2-v<version>` release builds the tag, signs and notarizes the macOS apps with the repository's `MACOS_CERT_*` and `APPLE_*` secrets, and attaches all eight archives and both checksum files. If no hosted macOS runner has started after 15 minutes, the workflow hands the build to the maintainer's Mac, as darius's macOS workflow does: it dispatches itself with `macos_runner=self-hosted` and `release_tag=<tag>` and cancels the waiting run. That dispatch can also be run by hand. The run builds MRTIPlug2Embedded's runtime from the tag too, so it always matches the source. Its private ggml-cuda takes over an hour to compile, so the first run for a ggml pin keeps it as an attested artifact for 90 days and later runs reuse it, as darius's Windows release does.
+The [MRTIPlug2 workflow](../.github/workflows/mrtiplug2.yml) builds and packages the products for Windows and macOS on pull requests that touch them. The apps release on their own tags, `mrtiplug2-v<version>`, which must match `PLUG_VERSION_STR` in `jam/demo/config.h`, `jam/embedded/config.h` and `jam/keys/config.h`. The darius workflows skip those tags, and the MRTIPlug2 workflow skips darius's `v<version>` tags. Publishing an `mrtiplug2-v<version>` release builds the tag, signs and notarizes the macOS apps with the repository's `MACOS_CERT_*` and `APPLE_*` secrets, and attaches all thirteen archives and both checksum files. If no hosted macOS runner has started after 15 minutes, the workflow hands the build to the maintainer's Mac, as darius's macOS workflow does: it dispatches itself with `macos_runner=self-hosted` and `release_tag=<tag>` and cancels the waiting run. That dispatch can also be run by hand. The run builds the bundled runtime from the tag too, so it always matches the source. Its private ggml-cuda takes over an hour to compile, so the first run for a ggml pin keeps it as an attested artifact for 90 days and later runs reuse it, as darius's Windows release does.

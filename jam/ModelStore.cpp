@@ -31,6 +31,8 @@ namespace mrtjam {
 namespace {
 constexpr const char* gguf = "thepatch/Magenta-RealTime-3-GGUF";
 constexpr const char* ggufRevision = "c9924b9df4d30ead750c178499b590736fa69891";
+constexpr const char* mrt2 = "thepatch/Magenta-RealTime-2-GGUF";
+constexpr const char* mrt2Revision = "cb62ae9f625d50c84f3a0be24fc318cd8b47deb9";
 constexpr const char* official = "google/magenta-realtime-3";
 constexpr const char* officialRevision = "d432ee581d834114ee99e1b11cca1b1d91f5b61b";
 
@@ -52,6 +54,14 @@ const ModelFile q4{gguf, ggufRevision, "magenta-realtime-3-base-Q4_K_M.gguf", "m
                    "9763ff83cb0dc56fe204fa95ffa0cc9207cb6edff71490ac45d664abb52a32c0", 1769569984, "MRT3 Q4_K_M"};
 const ModelFile q8{gguf, ggufRevision, "magenta-realtime-3-base-Q8_0.gguf", "magenta-realtime-3-base-Q8_0.gguf",
                    "b55b57cba8b8302d884b2038a3badef439814e2689782977eb274ba08d9c7c2b", 2667577024, "MRT3 Q8_0"};
+const ModelFile mrt2Models[]{ // in the order of Mrt2
+  {mrt2, mrt2Revision, "magenta-realtime-2-base-Q8_0.gguf", "magenta-realtime-2-base-Q8_0.gguf",
+   "37f36969be3c9563164e8b033fdb10244910a950b5243c380bafb053f81498f1", 2703298720, "MRT2 base Q8_0"},
+  {mrt2, mrt2Revision, "magenta-realtime-2-base-Q4_K_M.gguf", "magenta-realtime-2-base-Q4_K_M.gguf",
+   "aa3cfe94118d72cb482f1522519fcf9ed77c9faaea379b970d78fb5caee612ef", 1734267072, "MRT2 base Q4_K_M"},
+  {mrt2, mrt2Revision, "magenta-realtime-2-small-Q8_0.gguf", "magenta-realtime-2-small-Q8_0.gguf",
+   "dcb32b6d1459399bd63a88a01d4a0209c7b0b1b3b629f3f788681765e66408aa", 310778016, "MRT2 small Q8_0"},
+};
 constexpr const char* checksums = "SHA256SUMS";
 
 int64_t fileBytes(const fs::path& path) {
@@ -269,6 +279,12 @@ std::vector<ModelFile> modelFiles(Quant quant) {
   return files;
 }
 
+std::vector<ModelFile> modelFiles(Mrt2 model) {
+  std::vector<ModelFile> files(std::begin(shared), std::end(shared));
+  files.push_back(mrt2Models[static_cast<int>(model)]);
+  return files;
+}
+
 std::string quantName(Quant quant) { return quant == Quant::q8 ? "Q8_0" : "Q4_K_M"; }
 
 std::string modelUrl(const ModelFile& file) {
@@ -286,10 +302,10 @@ fs::path transformerPath(const fs::path& models, Quant quant) {
 fs::path codecPath(const fs::path& models) { return models / fs::u8path(shared[0].localPath); }
 fs::path musiccocaPath(const fs::path& models) { return models / "resources" / "musiccoca"; }
 
-int64_t missingBytes(const fs::path& models, Quant quant) {
+int64_t missingBytes(const fs::path& models, const std::vector<ModelFile>& files) {
   const auto checked = readChecked(models);
   int64_t missing = 0;
-  for (const auto& file : modelFiles(quant))
+  for (const auto& file : files)
     if (!present(models, file, checked)) missing += file.bytes;
   return missing;
 }
@@ -331,7 +347,7 @@ ModelDownloader::~ModelDownloader() {
   if (worker_.joinable()) worker_.join();
 }
 
-bool ModelDownloader::start(const fs::path& models, Quant quant) {
+bool ModelDownloader::start(const fs::path& models, std::vector<ModelFile> files) {
   if (busy_.exchange(true)) return false;
   if (worker_.joinable()) worker_.join();
   cancel_ = false;
@@ -341,7 +357,7 @@ bool ModelDownloader::start(const fs::path& models, Quant quant) {
     hasResult_ = false;
     status_ = "starting the download";
   }
-  worker_ = std::thread(&ModelDownloader::run, this, models, quant);
+  worker_ = std::thread(&ModelDownloader::run, this, models, std::move(files));
   return true;
 }
 
@@ -375,13 +391,13 @@ void ModelDownloader::finish(bool ok, std::string message) {
   busy_ = false;
 }
 
-void ModelDownloader::run(fs::path models, Quant quant) {
+void ModelDownloader::run(fs::path models, std::vector<ModelFile> wanted) {
   const std::string cancelled = "download cancelled. it resumes where it stopped";
   try {
     const auto checked = readChecked(models);
     std::vector<ModelFile> files;
     int64_t total = 0;
-    for (const auto& file : modelFiles(quant))
+    for (const auto& file : wanted)
       if (!present(models, file, checked)) {
         files.push_back(file);
         total += file.bytes;
@@ -445,7 +461,7 @@ void ModelDownloader::run(fs::path models, Quant quant) {
       report(0);
     }
     progress_ = 1.f;
-    finish(true, quantName(quant) + " models ready");
+    finish(true, "models ready");
   } catch (const std::exception& error) {
     finish(false, error.what());
   }

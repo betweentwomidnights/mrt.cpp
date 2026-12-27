@@ -16,6 +16,26 @@ constexpr double strike_delay = static_cast<double>(strike_delay_samples) / code
 constexpr double recent_strike = 0.16;
 }  // namespace
 
+void validate_curve(const Curve & curve) {
+    if (curve.empty()) throw std::invalid_argument("a curve needs at least one point");
+    double last = 0;
+    for (const auto & point : curve) {
+        if (!std::isfinite(point.beat) || !std::isfinite(point.value) || point.beat < last) {
+            throw std::invalid_argument("a curve's points must be in order, from beat 0 on");
+        }
+        last = point.beat;
+    }
+}
+
+double curve_at(const Curve & curve, double beat) {
+    const auto next = std::upper_bound(curve.begin(), curve.end(), beat,
+                                       [](double at, const CurvePoint & point) { return at < point.beat; });
+    if (next == curve.begin()) return next->value;
+    const auto & from = *(next - 1);
+    if (next == curve.end()) return from.value;
+    return from.value + (next->value - from.value) * (beat - from.beat) / (next->beat - from.beat);
+}
+
 void validate_score(const ScoreRender & score) {
     if (!score.samples) throw std::invalid_argument("expected a length to render");
     if (!std::isfinite(score.pulse) || score.pulse < 0 || (score.pulse > 0 && score.pulse < 0.25)) {
@@ -26,7 +46,7 @@ void validate_score(const ScoreRender & score) {
         throw std::invalid_argument("audio to continue from already sets the tempo, so leave out the count-in");
     }
     if (score.beats_per_bar < 1 || score.beats_per_bar > 32) throw std::invalid_argument("a bar must have 1 to 32 beats");
-    const bool timed = !score.notes.empty() || score.count_in_bars;
+    const bool timed = !score.notes.empty() || score.count_in_bars || score.style_at;
     if (timed && !(score.bpm >= 30 && score.bpm <= 300)) throw std::invalid_argument("bpm must be between 30 and 300");
     for (const auto & note : score.notes) {
         if (!std::isfinite(note.beat) || !std::isfinite(note.beats) || note.beat < 0 || note.beats <= 0 ||
@@ -85,6 +105,10 @@ OfflineResult render_score(const OfflineRender & settings, const ScoreRender & s
     auto result = render_generation(settings, frames, [&](std::size_t frame) {
         auto controls = score.controls;
         controls.notes = states.empty() ? free_notes() : states[frame];
+        if (score.style_at) {
+            const double middle = (frame + 0.5) * codec_frame_samples - lead;
+            controls.style = score.style_at(std::max(middle, 0.0) / codec_sample_rate * score.bpm / 60);
+        }
         return controls;
     }, std::move(context), progress);
 

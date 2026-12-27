@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(mrt_cpp VERSION 0.5.0 LANGUAGES C CXX)
+project(mrt_cpp VERSION 0.6.0 LANGUAGES C CXX)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 option(MRT_CUDA "Build the GGML CUDA backend" OFF)
@@ -117,6 +117,11 @@ if(MRT_BUILD_TESTS)
     target_include_directories(mrt-score-test PRIVATE src)
     target_link_libraries(mrt-score-test PRIVATE mrt)
     add_test(NAME mrt-score-contract COMMAND mrt-score-test)
+    add_executable(mrt-transcribe-test tests/transcribe_test.cpp src/transcribe.cpp vendor/yyjson/yyjson.c)
+    target_include_directories(mrt-transcribe-test PRIVATE src)
+    target_include_directories(mrt-transcribe-test SYSTEM PRIVATE vendor/yyjson)
+    target_link_libraries(mrt-transcribe-test PRIVATE mrt)
+    add_test(NAME mrt-transcribe-contract COMMAND mrt-transcribe-test)
 endif()
 
 if(MRT_MUSICCOCA)
@@ -157,7 +162,7 @@ if(MRT_MUSICCOCA)
     target_link_libraries(mrt-runtime PRIVATE mrt-musiccoca-lib)
     target_compile_definitions(mrt-runtime PRIVATE MRT_HAS_MUSICCOCA)
 
-    add_executable(darius-server src/darius-server.cpp vendor/cpp-httplib/httplib.cpp vendor/yyjson/yyjson.c)
+    add_executable(darius-server src/darius-server.cpp src/transcribe.cpp vendor/cpp-httplib/httplib.cpp vendor/yyjson/yyjson.c)
     target_include_directories(darius-server SYSTEM PRIVATE vendor/cpp-httplib vendor/yyjson)
     target_compile_definitions(darius-server PRIVATE MRT_RUNTIME_VERSION="${PROJECT_VERSION}"
         CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH=16384)

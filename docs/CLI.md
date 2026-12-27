@@ -19,7 +19,7 @@ cmake --build build-cuda -j 4
 
 The depth decoder keeps one GGML graph per RVQ level so CUDA can replay it across frames. Set `GGML_CUDA_DISABLE_GRAPHS=1` before launch to measure direct dispatch with the same build.
 
-For Vulkan, install Vulkan development headers, `glslc`, and the SPIR-V Headers CMake package, then configure with `-DMRT_VULKAN=ON`. Select `--backend vulkan` at runtime. The runtime sets `GGML_VK_DISABLE_NARROW_MUL_MAT=1` unless it is already set, because GGML's narrow coopmat2 tiles slow streaming SpectroStream on NVIDIA GPUs. Set `MRT_VULKAN_NARROW_MUL_MAT=1` to use those tiles. See [the benchmark and profiling commands](BENCHMARKS.md).
+For Vulkan, install Vulkan development headers, `glslc`, and the SPIR-V Headers CMake package, then configure with `-DMRT_VULKAN=ON`. Select `--backend vulkan` at runtime. It uses the first discrete GPU, or `Vulkan0` when there is none. `--backend Vulkan1` picks a device by name. The runtime sets `GGML_VK_DISABLE_NARROW_MUL_MAT=1` unless it is already set, because GGML's narrow coopmat2 tiles slow streaming SpectroStream on NVIDIA GPUs. Set `MRT_VULKAN_NARROW_MUL_MAT=1` to use those tiles. See [the benchmark and profiling commands](BENCHMARKS.md).
 
 For darius, see [offline accompaniment and bar-aligned priming](OFFLINE.md), the [native server and C ABI](C_ABI_V1.md), and [runtime packages](DISTRIBUTION.md).
 
@@ -53,7 +53,7 @@ echo '60f3e813d9da4a41a166c734a3074e6d54254c2fc14b0817bad6b8d25cddc044  models/m
 python tools/convert-mrt2.py models/mrt2_base.safetensors models/magenta-realtime-2-base-Q8_0.gguf --outtype q8_0
 ```
 
-The SHA-256 of `mrt2_small.safetensors` is `5dd1cbc7c606c512c21de0bcb04d4818bf0a3b873d7cbb9d1556d67d3b034de3`. MRT2 and MRT3 share one SpectroStream decoder, so `spectrostream-mrt3-F32.gguf` works for both. See [what quantization costs](BENCHMARKS.md#quantization) before choosing a type.
+The SHA-256 of `mrt2_small.safetensors` is `5dd1cbc7c606c512c21de0bcb04d4818bf0a3b873d7cbb9d1556d67d3b034de3`. Prebuilt base Q8_0, base Q4_K_M and small Q8_0 GGUFs are on [Hugging Face](https://huggingface.co/thepatch/Magenta-RealTime-2-GGUF). MRT2 and MRT3 share one SpectroStream decoder, so `spectrostream-mrt3-F32.gguf` works for both. See [what quantization costs](BENCHMARKS.md#quantization) before choosing a type.
 
 ## generate with MRT2
 

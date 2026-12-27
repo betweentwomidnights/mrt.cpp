@@ -1,6 +1,7 @@
 #pragma once
 #include "IPlug_include_in_plug_hdr.h"
 #include "KeysEngine.h"
+#include "ModelStore.h"
 #include "Presets.h"
 #include "TakeRecorder.h"
 
@@ -36,12 +37,14 @@ private:
   void toggleTransport();
   void continueFromClip();
 
-  // The MRT2 files live in one folder, which the app and plug-in share.
+  // The MRT2 files live in one folder, which the app and plug-in share. A file
+  // already there is used as it is, so only the ones that aren't are downloaded.
   void findModels();
   void chooseModels();
-  std::filesystem::path modelFile() const;
   std::filesystem::path models_;
-  std::string missingModel_;
+  std::string modelError_;
+  mrtjam::ModelDownloader downloader_;
+  std::vector<mrtjam::ModelFile> missing_;
   int checkedModel_ = -1;
 
   // A preset holds what MRT2 plays: the prompts, the note settings and the sound.

@@ -1,8 +1,8 @@
 #pragma once
 #define PLUG_NAME "MRT2Keys"
 #define PLUG_MFR "the collabage patch"
-#define PLUG_VERSION_HEX 0x00000100
-#define PLUG_VERSION_STR "0.1.0"
+#define PLUG_VERSION_HEX 0x00000800
+#define PLUG_VERSION_STR "0.8.0"
 #define PLUG_UNIQUE_ID 'MR2k'
 #define PLUG_MFR_ID 'Tcpa'
 #define PLUG_URL_STR "https://github.com/betweentwomidnights/mrt.cpp"
@@ -22,8 +22,9 @@
 #define PLUG_DOES_MPE 0
 #define PLUG_DOES_STATE_CHUNKS 1
 #define PLUG_HAS_UI 1
-#define PLUG_WIDTH 640
-#define PLUG_HEIGHT 682
+#define PLUG_WIDTH 736
+#define PLUG_HEIGHT 737
+#define JAM_TEXT_SCALE 1.2f
 #define PLUG_FPS 30
 #define PLUG_SHARED_RESOURCES 0
 #define PLUG_HOST_RESIZE 0

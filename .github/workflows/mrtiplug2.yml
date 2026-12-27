@@ -1,8 +1,9 @@
 name: MRTIPlug2 apps
 
-# Builds MRTIPlug2Demo (connects to a darius server, such as gary4local's) and
-# MRTIPlug2Embedded (runs MRT3 itself, downloads its models), each as an app
-# and a VST3, for Windows and Apple Silicon. MRTIPlug2Embedded ships the darius
+# Builds MRTIPlug2Demo (connects to a darius server, such as gary4local's),
+# MRTIPlug2Embedded (runs MRT3 itself, downloads its models) and MRT2Keys (plays
+# MRT2 from MIDI, downloads its models too), each as an app and a VST3, for
+# Windows and Apple Silicon. MRTIPlug2Embedded and MRT2Keys ship the darius
 # runtime built here from the same commit with MRT_PRIVATE_GGML, so its GGML
 # libraries can't collide with another plug-in's inside a DAW; darius's own
 # releases keep the plain names gary4local expects. On macOS everything is
@@ -205,7 +206,7 @@ jobs:
           $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
           "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
           "$sdk\Bin" >> $env:GITHUB_PATH
-      # The darius runtime the embedded app and plug-in ship, from this commit
+      # The darius runtime MRTIPlug2Embedded and MRT2Keys ship, from this commit
       # and configured as release-windows.yml does, plus MRT_PRIVATE_GGML.
       - name: Build and package the plug-in runtime
         shell: pwsh
@@ -230,7 +231,7 @@ jobs:
             -SentencePieceLicense "$deps/sentencepiece/LICENSE" `
             -PrebuiltCuda "$env:RUNNER_TEMP/ggml-cuda-bundle" -Development:(!$env:RELEASE_TAG)
           "PLUGIN_RUNTIME=$runtime" >> $env:GITHUB_ENV
-      - name: Build both products
+      - name: Build the products
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -354,7 +355,7 @@ jobs:
             echo "SIGNING_KEYCHAIN=$keychain"
           } >> "$GITHUB_ENV"
 
-      # The darius runtime the embedded app and plug-in ship, from this commit
+      # The darius runtime MRTIPlug2Embedded and MRT2Keys ship, from this commit
       # and built as macos-check.yml does, plus MRT_PRIVATE_GGML. Signed and
       # notarized with the bundles it goes into.
       - name: Build and package the plug-in runtime
@@ -366,7 +367,7 @@ jobs:
           python3 ci/package-macos.py "${args[@]}"
           echo "PLUGIN_RUNTIME=$RUNNER_TEMP/plugin-runtime" >> "$GITHUB_ENV"
 
-      - name: Build both products
+      - name: Build the products
         run: |
           build="$RUNNER_TEMP/jam"
           cmake -S jam -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release

@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "score.h"
 #include "stream.h"
+#include "transcribe.h"
 #include "wav.h"
 
 #include "httplib.h"
@@ -31,12 +32,14 @@ constexpr std::size_t max_body = 256 * 1024 * 1024;
 // The longest MRT_MAX_SECONDS may be.
 constexpr int max_render_seconds = 600;
 constexpr std::size_t max_notes = 100000;
+constexpr std::size_t max_curve_points = 1000;
 // MRT2 remembers about 20 seconds, so longer audio only takes longer to read.
 constexpr int context_seconds = 30;
 constexpr std::size_t audio_bytes = 2 * mrt::PCMFrame{}.size();
 using Json = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
 using MutableJson = std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)>;
 using Styles = std::vector<std::pair<std::string, float>>;
+using StyleCurves = std::vector<std::pair<std::string, mrt::Curve>>;
 
 std::string env(const char *name, std::string missing = {}) {
     if (const char *value = std::getenv(name)) return value;
@@ -112,6 +115,39 @@ Styles legacy_styles(yyjson_val *root) {
             styles[1].second = weight(mix);
             styles[0].second = 1 - styles[1].second;
         }
+    }
+    return styles;
+}
+
+// For /generate, a weight is a number or its curve: [[beat, weight], ...].
+StyleCurves style_curves(yyjson_val *root) {
+    StyleCurves styles;
+    auto *items = yyjson_obj_get(root, "styles");
+    if (!items) {
+        for (auto &[text, value] : legacy_styles(root)) styles.push_back({text, {{0, value}}});
+        return styles;
+    }
+    if (!yyjson_is_arr(items) || yyjson_arr_size(items) > 4) throw std::invalid_argument("expected up to four styles");
+    size_t index, count;
+    yyjson_val *item;
+    yyjson_arr_foreach(items, index, count, item) {
+        mrt::Curve curve;
+        auto *level = yyjson_obj_get(item, "weight");
+        if (yyjson_is_arr(level)) {
+            if (yyjson_arr_size(level) > max_curve_points) throw std::invalid_argument("a style's curve has too many points");
+            size_t at, points;
+            yyjson_val *point;
+            yyjson_arr_foreach(level, at, points, point) {
+                if (!yyjson_is_arr(point) || yyjson_arr_size(point) != 2) {
+                    throw std::invalid_argument("a style's curve is a list of [beat, weight] points");
+                }
+                curve.push_back({number(yyjson_arr_get(point, 0)), weight(yyjson_arr_get(point, 1))});
+            }
+        } else {
+            curve.push_back({0, weight(level)});
+        }
+        mrt::validate_curve(curve);
+        styles.emplace_back(prompt(yyjson_obj_get(item, "text")), std::move(curve));
     }
     return styles;
 }
@@ -291,6 +327,13 @@ struct Paths {
     const std::string backend = env("MRT_BACKEND", "cuda");
     const std::string mrt2_base = env("MRT2_MODEL", generation_model("base"));
     const std::string mrt2_small = generation_model("small");
+    const mrt::Transcriber transcriber{env("MRT_TRANSCRIBER"), env("MRT_TRANSCRIPTION_MODEL"), backend == "cpu"};
+
+    // MRT2 runs without MRT3, so MRT3 may not be there.
+    bool has_mrt3() const {
+        std::error_code ignored;
+        return std::filesystem::is_regular_file(model, ignored);
+    }
 
     // The MRT2 checkpoints /generate can use, best first.
     std::vector<std::array<std::string, 3>> generation_models() const {
@@ -562,6 +605,10 @@ void run_live(httplib::ws::WebSocket & socket, const Paths &paths) {
     if (yyjson_obj_get(root, "priming")) throw std::invalid_argument("priming is available for offline renders");
     const auto model = string(yyjson_obj_get(root, "model"));
     if (!model.empty() && model != "base") throw std::invalid_argument("choose an available model");
+    if (!paths.has_mrt3()) {
+        socket.send(std::string("{\"type\":\"error\",\"message\":\"darius has no MRT3 model yet\"}"));
+        return;
+    }
     const bool live = yyjson_obj_get(root, "styles") != nullptr;
     auto styles = live ? live_styles(yyjson_obj_get(root, "styles")) : legacy_styles(root);
     const auto lead = yyjson_is_true(yyjson_obj_get(root, "earlyOutput")) ? mrt::max_stream_lead : 0;
@@ -638,6 +685,7 @@ public:
         auto *root = yyjson_doc_get_root(doc.get());
         const auto model = string(yyjson_obj_get(root, "model"));
         if (!model.empty() && model != "base") throw std::invalid_argument("choose an available model");
+        if (!paths_.has_mrt3()) throw std::invalid_argument("darius has no MRT3 model yet");
         const auto styles = yyjson_obj_get(root, "styles") ? live_styles(yyjson_obj_get(root, "styles")) : legacy_styles(root);
         mrt::WavExtent source;
         auto audio = mrt::decode_wav_stereo(request.body, mrt::codec_sample_rate, &source);
@@ -700,21 +748,74 @@ public:
         mrt::OfflineRender settings{(*model)[2], paths_.codec, paths_.backend};
         settings.sampling.seed = seed(root);
 
-        const auto styles = yyjson_obj_get(root, "styles") ? live_styles(yyjson_obj_get(root, "styles")) : legacy_styles(root);
-        const auto prompts = style_prompts(styles);
+        const auto curves = style_curves(root);
+        const bool changes = std::any_of(curves.begin(), curves.end(), [](const auto &style) { return style.second.size() > 1; });
+        Styles styles;
+        const auto encode = [&](double beat) {
+            Styles next;
+            for (const auto &[text, curve] : curves) next.emplace_back(text, static_cast<float>(mrt::curve_at(curve, beat)));
+            if (changes) {
+                // Only the balance counts. In steps this small, a slow fade needs few new styles.
+                float total = 0;
+                for (const auto &style : next) total += style.second;
+                for (auto &style : next) style.second = total > 0 ? std::round(100 * style.second / total) / 100 : 0;
+                if (next == styles) return score.controls.style;
+            }
+            styles = std::move(next);
+            const auto prompts = style_prompts(styles);
+            mrt_error_v1 error{sizeof(error)};
+            const auto status = mrt_get_stream_api(MRT_STREAM_ABI_VERSION_1)->encode_style(
+                context_, prompts.data(), static_cast<uint32_t>(prompts.size()), sizeof(mrt_prompt_v1),
+                settings.sampling.seed, score.controls.style.data(), mrt::style_levels, &error);
+            if (status == MRT_INVALID_ARGUMENT) throw std::invalid_argument(error.message);
+            if (status != MRT_OK) throw std::runtime_error(error.message);
+            return score.controls.style;
+        };
         progress.start();
         struct Stop { RenderProgress &progress; ~Stop() { progress.stop(); } } stop{progress};
-        mrt_error_v1 error{sizeof(error)};
-        const auto status = mrt_get_stream_api(MRT_STREAM_ABI_VERSION_1)->encode_style(
-            context_, prompts.data(), static_cast<uint32_t>(prompts.size()), sizeof(mrt_prompt_v1),
-            settings.sampling.seed, score.controls.style.data(), mrt::style_levels, &error);
-        if (status == MRT_INVALID_ARGUMENT) throw std::invalid_argument(error.message);
-        if (status != MRT_OK) throw std::runtime_error(error.message);
+        encode(0);
+        if (changes) score.style_at = encode;
+        mrt::validate_score(score);
         const auto result = mrt::render_score(settings, score, [&](mrt::RenderStage stage, size_t completed, size_t total) {
             RenderProgress::update(&progress, static_cast<uint32_t>(stage), completed, total);
         });
         response.set_header("X-MRT-Seed", std::to_string(settings.sampling.seed));
         response.set_content(mrt::encode_wav_48k(result.stereo.data(), result.stereo.size()), "audio/wav");
+    }
+
+    // The notes in a recording, ready to send to /generate.
+    void transcribe(const httplib::Request &request, httplib::Response &response, RenderProgress &) {
+        if (!paths_.transcriber.available()) throw std::invalid_argument("darius has no transcriber installed");
+        const auto doc = parse(request.body);
+        auto *root = yyjson_doc_get_root(doc.get());
+        auto *audio = yyjson_obj_get(root, "audio_data");
+        auto *tempo = yyjson_obj_get(root, "bpm");
+        const double bpm = tempo ? number(tempo) : 0;
+        if (!(bpm >= 30 && bpm <= 300)) throw std::invalid_argument("bpm must be between 30 and 300");
+        if (!yyjson_is_str(audio)) throw std::invalid_argument("audio_data is not base64");
+        const auto stereo = mrt::decode_wav_stereo(decode_base64({yyjson_get_str(audio), yyjson_get_len(audio)}), mrt::codec_sample_rate);
+        const double seconds = static_cast<double>(stereo.size() / 2) / mrt::codec_sample_rate;
+        if (stereo.empty()) throw std::invalid_argument("there is no audio to transcribe");
+        if (seconds > max_seconds_) throw std::invalid_argument("darius transcribes at most " + std::to_string(max_seconds_) + " seconds");
+        const auto heard = mrt::transcribe(paths_.transcriber, stereo, bpm);
+
+        MutableJson result(yyjson_mut_doc_new(nullptr), yyjson_mut_doc_free);
+        auto *out = yyjson_mut_obj(result.get());
+        yyjson_mut_doc_set_root(result.get(), out);
+        yyjson_mut_obj_add_real(result.get(), out, "seconds", seconds);
+        yyjson_mut_obj_add_real(result.get(), out, "bpm", bpm);
+        const auto add = [&](const char *name, const std::vector<mrt::BeatNote> &notes) {
+            auto *list = yyjson_mut_obj_add_arr(result.get(), out, name);
+            for (const auto &note : notes) {
+                auto *item = yyjson_mut_arr_add_obj(result.get(), list);
+                yyjson_mut_obj_add_real(result.get(), item, "beat", note.beat);
+                yyjson_mut_obj_add_real(result.get(), item, "beats", note.beats);
+                yyjson_mut_obj_add_int(result.get(), item, "pitch", note.pitch);
+            }
+        };
+        add("melody", heard.melody);
+        add("chords", heard.chords);
+        response.set_content(write_json(result.get()), "application/json");
     }
 
 private:
@@ -777,14 +878,16 @@ int main(int argc, char **argv) {
         server.Get("/health", [&](const auto &, auto &response) {
             response.set_content(std::string("{\"service\":\"darius\",\"version\":\"") + MRT_RUNTIME_VERSION +
                 "\",\"busy\":" + (busy ? "true" : "false") +
-                ",\"models\":[{\"id\":\"base\",\"label\":\"MRT3 base\"}],\"offline\":true,\"live\":true" +
-                ",\"generateModels\":" + generation_models(paths) +
+                ",\"models\":" + (paths.has_mrt3() ? "[{\"id\":\"base\",\"label\":\"MRT3 base\"}]" : "[]") +
+                ",\"offline\":true,\"live\":true" +
+                ",\"generateModels\":" + generation_models(paths) + ",\"styleCurves\":true" +
+                ",\"transcribes\":" + (paths.transcriber.available() ? "true" : "false") +
                 ",\"maxSeconds\":" + std::to_string(limit) +
                 progress.member() + "}", "application/json");
         });
         server.Get("/props", [&](const auto &, auto &response) { response.set_content(props(), "application/json"); });
-        const auto offline_post = [&](const char *path, auto operation) {
-            server.Post(path, [&, operation](const httplib::Request &request, httplib::Response &response) {
+        const auto offline_post = [&](const char *path, auto operation, const char *failure) {
+            server.Post(path, [&, operation, failure](const httplib::Request &request, httplib::Response &response) {
                 if (!local_origin(request)) { response.status = 403; return; }
                 const Reservation reservation(busy);
                 if (!reservation) { response.status = 503; return; }
@@ -796,12 +899,13 @@ int main(int argc, char **argv) {
                 } catch (const std::exception &exception) {
                     response.status = 500;
                     std::cerr << exception.what() << '\n';
-                    response.set_content("darius could not render this audio", "text/plain");
+                    response.set_content(failure, "text/plain");
                 }
             });
         };
-        offline_post("/render", &OfflineEndpoint::render);
-        offline_post("/generate", &OfflineEndpoint::generate);
+        offline_post("/render", &OfflineEndpoint::render, "darius could not render this audio");
+        offline_post("/generate", &OfflineEndpoint::generate, "darius could not render this audio");
+        offline_post("/transcribe", &OfflineEndpoint::transcribe, "darius could not transcribe this audio");
         server.WebSocket("/stream", [&](const httplib::Request &request, httplib::ws::WebSocket &socket) {
             if (!local_origin(request)) { socket.close(httplib::ws::CloseStatus::PolicyViolation); return; }
             const Reservation reservation(busy);

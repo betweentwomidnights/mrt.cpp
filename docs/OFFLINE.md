@@ -56,7 +56,7 @@ MRT3 was trained across these guidance ranges, and each value rounds to the near
 | Key | Default | Effect |
 |---|---|---|
 | `model` | the first in `/health`'s `generateModels` | `mrt2-base` or `mrt2-small` |
-| `styles` | none | Up to four prompts with weights from 0 to 1. `prompts` and `mix` work as they do for `/render`. |
+| `styles` | none | Up to four prompts with weights from 0 to 1, which [can change over the render](#change-styles-over-time). `prompts` and `mix` work as they do for `/render`. |
 | `notes` | none | `beat` counts from 0, `beats` is the length and `pitch` is 0 to 127. Without notes, MRT2 chooses what to play. |
 | `bpm`, `beatsPerBar` | none, 4 | Notes, `bars` and the count-in need `bpm`, from 30 to 300. |
 | `bars` or `seconds` | to the end of the last note's bar | Length. `MRT_MAX_SECONDS` limits it. |
@@ -88,6 +88,44 @@ MRT2 has no tempo input. For MIDI with drums or a groove, send `"pulse": 1` and 
 | Both | 6 of 6 |
 
 The pulse strikes held chords again, so leave it out for pads that should ring. A continuation takes its tempo from the recording. Sparse single notes, such as a slow solo piano line, can come out very quiet.
+
+### Change styles over time
+
+Give a style's `weight` as a curve, a list of `[beat, weight]` points in order. This fades from one style to another over bars 5 to 8:
+
+```json
+{
+  "styles": [
+    {"text": "felt piano", "weight": [[16, 1], [32, 0]]},
+    {"text": "disco funk", "weight": [[16, 0], [32, 1]]}
+  ]
+}
+```
+
+A curve is straight between its points and flat before the first and after the last. Two points on one beat are a jump. Weights are relative, so a style that fades alone changes nothing until it reaches 0. Where every weight is 0, MRT2 has no style to follow and plays what it likes.
+
+Curves need `bpm`, and work the same with notes, a count-in or audio to continue from. `/health` has `"styleCurves": true` in versions that take them. Older ones reject the request.
+
+## Notes from a recording
+
+`POST /transcribe` turns a recording into notes for `/generate`. MRT2 mostly ignores the harmony of audio it continues from, but follows notes closely, so this is the way to have it play along with a recording.
+
+It runs `yue2-transcribe` from [yue2.cpp](https://github.com/betweentwomidnights/yue2.cpp) with the SheetSage2 model, neither of which darius includes. Set `MRT_TRANSCRIBER` to the program and `MRT_TRANSCRIPTION_MODEL` to the GGUF. darius looks for them on each request, so they can be added while it runs, and `/health` has `"transcribes": true` when both are there. No yuey server is needed.
+
+Send `audio_data`, a WAV in base64, and its `bpm`. The reply has the notes in beats at that tempo:
+
+```json
+{
+  "seconds": 32.0,
+  "bpm": 120.0,
+  "melody": [{"beat": 0.5, "beats": 0.5, "pitch": 75}],
+  "chords": [{"beat": 0.0, "beats": 4.0, "pitch": 36}]
+}
+```
+
+Join the two lists, or pick one, for `notes`. The melody is one line, sung or played. Chords are voiced from their names over a bass note, not as the recording voiced them, and struck again in every bar. Drums and other parts are not transcribed. Notes snap to a quarter of a beat where they were heard, so a wrong guess at the tempo by SheetSage2 does not move them.
+
+`/transcribe` shares the inference reservation and the `MRT_MAX_SECONDS` limit, but reports no `progress`. With `MRT_BACKEND=cpu` the transcriber uses the CPU too. Otherwise it picks its own device.
 
 ## Eight bars at 84 BPM
 

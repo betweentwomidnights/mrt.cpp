@@ -64,6 +64,20 @@ int main() {
     CHECK(rejects(score, [](auto & s) { s.controls.note_guidance = 8; }));
     CHECK(!rejects(score, [](auto & s) { s.notes.clear(); s.bpm = 0; }));
 
+    // A changing style is in beats too.
+    CHECK(rejects(score, [](auto & s) { s.notes.clear(); s.bpm = 0; s.style_at = [](double) { return StyleTokens{}; }; }));
+
+    const Curve curve{{4, 0.2}, {8, 1}, {8, 0}, {10, 0.5}};
+    validate_curve(curve);
+    CHECK(near(curve_at(curve, 0), 0.2) && near(curve_at(curve, 6), 0.6) && near(curve_at(curve, 99), 0.5));
+    CHECK(near(curve_at(curve, 8), 0) && curve_at(curve, 7.999) > 0.99 && near(curve_at(curve, 9), 0.25));
+    CHECK(near(curve_at({{0, 0.7}}, 3), 0.7));
+    for (const Curve & bad : {Curve{}, Curve{{2, 1}, {1, 1}}, Curve{{-1, 1}}, Curve{{nan, 1}}}) {
+        bool threw = false;
+        try { validate_curve(bad); } catch (const std::invalid_argument &) { threw = true; }
+        CHECK(threw);
+    }
+
     const auto drums = count_in(90, 2, 3, 48000);
     CHECK(drums.size() == 192000);
     for (const auto sample : drums) CHECK(std::abs(sample) <= 1);

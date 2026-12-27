@@ -15,6 +15,9 @@ namespace mrtjam {
 // an optional, larger download.
 enum class Quant { q4, q8 };
 
+// The MRT2 transformer MRT2Keys runs.
+enum class Mrt2 { baseQ8, baseQ4, smallQ8 };
+
 // One pinned file: where Hugging Face serves it, where it goes under the
 // models folder, and the size and SHA-256 it must have. These are the
 // revisions and checksums gary4local pins for darius.
@@ -28,8 +31,10 @@ struct ModelFile {
   const char* what;
 };
 
-// The codec and MusicCoCa files, then the transformer for quant.
+// The codec and MusicCoCa files, then the transformer. MRT2 and MRT3 share
+// everything but the transformer.
 std::vector<ModelFile> modelFiles(Quant quant);
+std::vector<ModelFile> modelFiles(Mrt2 model);
 std::string quantName(Quant quant);
 std::string modelUrl(const ModelFile& file);
 
@@ -39,10 +44,10 @@ std::filesystem::path transformerPath(const std::filesystem::path& models, Quant
 std::filesystem::path codecPath(const std::filesystem::path& models);
 std::filesystem::path musiccocaPath(const std::filesystem::path& models);
 
-// Bytes still to download or check for quant. A file counts as present when
-// it has its pinned size and the models folder's SHA256SUMS lists it with the
-// pinned checksum, which only a checked file gets.
-int64_t missingBytes(const std::filesystem::path& models, Quant quant);
+// Bytes still to download or check. A file counts as present when it has its
+// pinned size and the models folder's SHA256SUMS lists it with the pinned
+// checksum, which only a checked file gets.
+int64_t missingBytes(const std::filesystem::path& models, const std::vector<ModelFile>& files);
 std::string humanBytes(int64_t bytes);
 
 // SHA-256 of a file as lowercase hex, or empty when cancelled. Throws on a
@@ -50,13 +55,13 @@ std::string humanBytes(int64_t bytes);
 std::string fileSha256(const std::filesystem::path& file, const std::atomic<bool>& cancel,
                        const std::function<void(int64_t)>& progress = {});
 
-// Downloads what quant is missing with the system curl, off the UI thread.
+// Downloads the missing files with the system curl, off the UI thread.
 // Each file goes to <name>.part, resumes there after a cancel or failure, and
 // is renamed only once its size and SHA-256 match the pinned ones.
 class ModelDownloader {
 public:
   ~ModelDownloader();
-  bool start(const std::filesystem::path& models, Quant quant);
+  bool start(const std::filesystem::path& models, std::vector<ModelFile> files);
   void cancel() { cancel_ = true; }
   bool busy() const { return busy_; }
   float progress() const { return progress_; }
@@ -65,7 +70,7 @@ public:
   bool takeResult(bool& ok, std::string& message);
 
 private:
-  void run(std::filesystem::path models, Quant quant);
+  void run(std::filesystem::path models, std::vector<ModelFile> wanted);
   void setStatus(std::string text);
   void finish(bool ok, std::string message);
 
