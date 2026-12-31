@@ -164,6 +164,16 @@ def load_runtime(library):
     return 'v' + api.contents.runtime_version().decode()
 
 
+def check_build_paths(files, *folders):
+    """Refuse a package that names a folder of the build machine: a home folder can name its owner."""
+    folders = [os.fsencode(folder) + b'/' for folder in (ROOT, Path.home(), *folders)]
+    for file in files:
+        if file.is_file():
+            content = file.read_bytes()
+            if any(folder in content for folder in folders):
+                raise RuntimeError(f'{file.name} contains this machine\'s folder paths')
+
+
 def check_runtime(library):
     # In a child process, so the library is not held open while the stage is
     # archived and deleted, and nothing from this process helps it load.
@@ -361,6 +371,9 @@ def package_macos(args, version, temp):
                f'copy {product}.vst3 into {MAC_VST3} for your DAW and run it at 48 kHz, or open {product}.app.',
                MODELS.format(download=text['download'], models=f'~/Library/Application Support/{product}/models'),
                ONE_INSTANCE.format(model=text['model']))
+
+    for stage in stages:
+        check_build_paths(stage.rglob('*'), args.build_dir)
 
     # Inside out: libraries, then each bundle.
     for library in libraries:

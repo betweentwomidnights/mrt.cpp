@@ -101,7 +101,9 @@ def dependencies(deps, jobs):
     run('cmake', '-S', spm, '-B', spm_build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
         '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_OSX_DEPLOYMENT_TARGET={DEPLOYMENT_TARGET}',
         '-DCMAKE_POSITION_INDEPENDENT_CODE=ON', '-DSPM_ENABLE_SHARED=OFF',
-        '-DSPM_BUILD_TEST=OFF', '-DSPM_ENABLE_TCMALLOC=OFF')
+        '-DSPM_BUILD_TEST=OFF', '-DSPM_ENABLE_TCMALLOC=OFF',
+        # Its errors print __FILE__ too, from outside this repository. It maps those for GCC and Clang, not Apple's Clang.
+        f'-DCMAKE_CXX_FLAGS="-ffile-prefix-map={deps}/="')
     run('cmake', '--build', spm_build, '--target', 'sentencepiece-static', '--parallel', jobs)
     return lite, library, spm, spm_build / 'src/libsentencepiece.a'
 
@@ -129,6 +131,16 @@ def flatten(stage, binaries):
         for rpath in rpaths:
             run('install_name_tool', '-delete_rpath', rpath, file)
         run('codesign', '--force', '--sign', '-', file)
+
+
+def check_build_paths(files, *folders):
+    """Refuse a package that names a folder of the build machine: a home folder can name its owner."""
+    folders = [os.fsencode(folder) + b'/' for folder in (ROOT, Path.home(), *folders)]
+    for file in files:
+        if file.is_file():
+            content = file.read_bytes()
+            if any(folder in content for folder in folders):
+                raise RuntimeError(f'{file.name} contains this machine\'s folder paths')
 
 
 def notarize(archive, key, key_id, issuer):
@@ -254,6 +266,7 @@ def main():
                             (ROOT / 'vendor/yyjson/LICENSE', 'yyjson'), (lite / 'LICENSE', 'LiteRT'),
                             (spm / 'LICENSE', 'SentencePiece')]:
             shutil.copy2(file, stage / f'LICENSE-{label}.txt')
+        check_build_paths(stage.iterdir(), build)
 
         if identity:
             for file in binaries:

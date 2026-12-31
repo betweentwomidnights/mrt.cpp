@@ -93,6 +93,16 @@ def stage_icu(core):
     shutil.copy2(f'/usr/share/doc/libicu{version}/copyright', core / 'LICENSE-ICU.txt')
 
 
+def check_build_paths(files, *folders):
+    """Refuse a package that names a folder of the build machine: a home folder can name its owner."""
+    folders = [os.fsencode(folder) + b'/' for folder in (ROOT, Path.home(), *folders)]
+    for file in files:
+        if file.is_file():
+            content = file.read_bytes()
+            if any(folder in content for folder in folders):
+                raise RuntimeError(f'{file.name} contains this machine\'s folder paths')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', required=True, type=Path)
@@ -170,6 +180,7 @@ def main():
             'built_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         }
         (core / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
+        check_build_paths([*core.iterdir(), backend], build)
         for name, files in [('core', sorted(core.iterdir())), ('vulkan', [backend])]:
             with ZipFile(archives[name], 'x', ZIP_DEFLATED) as archive:
                 for file in files:
