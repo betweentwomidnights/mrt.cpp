@@ -60,6 +60,13 @@ elseif(DEFINED MRT_COMPUTED_GGML_PREFIX AND GGML_LIBRARY_PREFIX STREQUAL MRT_COM
     set(GGML_LIBRARY_PREFIX "" CACHE STRING "prefix for ggml's shared library file names" FORCE)
     unset(MRT_COMPUTED_GGML_PREFIX CACHE)
 endif()
+# ggml's asserts put __FILE__ in the binary: a path from the repository's root, not from the build machine's home folder.
+# MSVC has no documented option for this.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT MSVC)
+    foreach(_language C CXX OBJC OBJCXX)
+        add_compile_options("$<$<COMPILE_LANGUAGE:${_language}>:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/=>")
+    endforeach()
+endif()
 add_subdirectory(ggml)
 if(MRT_VULKAN)
     # This GGML revision uses SPIR-V opcodes without including their header.
